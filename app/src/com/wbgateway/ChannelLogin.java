@@ -185,18 +185,16 @@ public final class ChannelLogin {
         s.loginType = LoginProviders.ZCODE;
         s.state = UUID.randomUUID().toString().replace("-", "");
         // 门户侧要求的回跳地址：先落到 zcode 的 oauth 页面，再由它转自定义 scheme。
-        // 手机上拿不到 zcode:// 回调，所以用户完成登录后**复制地址栏的 code**
-        // 回到 App 粘贴 —— 这是一条不需要电脑的路径。
+        // 回调在 App 内置 WebView 里被截获（见 ZcodeLoginActivity），
+        // 外部浏览器那条路才需要用户把 code 粘回来。
+        // 版本号取线上值（ZcodeIdentity 从免鉴权的 client/configs 拉取并缓存）。
         s.redirectUri = "https://zcode.z.ai/app/oauth/login?redirect="
                 + urlEncode("zcode://oauth/callback")
-                + "&app_version=" + urlEncode(ZCODE_APP_VERSION);
+                + "&app_version=" + urlEncode(ZcodeIdentity.appVersion());
         s.loginUrl = "https://bigmodel.cn/login?redirect=" + urlEncode(s.redirectUri)
                 + "&appId=zcode&state=" + urlEncode(s.state);
         return s;
     }
-
-    /** ZCode 客户端版本号（上游会校验，与桌面版一致）。 */
-    private static final String ZCODE_APP_VERSION = "3.14.3";
 
     // ---- Raccoon ----
 
@@ -358,6 +356,9 @@ public final class ChannelLogin {
         c.zcodeJwt = zcodeJwt;
         c.refreshToken = refresh;
         c.domain = spec.apiDomain;
+        // 设备标识：上游按它做风控，首次生成后**永久复用**。
+        // 在登录时落定，后续聊天/额度/领取三条链路都发同一个值。
+        c.deviceMid = ZcodeIdentity.deviceMid(c);
         c.nickname = firstNonEmpty(data, "nickname", "user_name", "userName");
         if (c.nickname.isEmpty()) c.nickname = LoginProviders.jwtNickname(zcodeJwt);
         // 取不到真实昵称时**留空**，不要把渠道名当昵称存进去 —— 那会让界面显示成「名字 · 名字」
@@ -584,15 +585,10 @@ public final class ChannelLogin {
             // 拉不到就走内置表
         }
         if (channel.manualModels.isEmpty() && !LoginProviders.hasLiveModelCatalog(channel.loginType)) {
-            channel.manualModels = LoginProviders.defaultModelsFor(channel.loginType);
-            // 内置表里有规格/倍率的渠道，把规格一起写进去 ——
-            // 否则界面上只剩模型 id，看不出「哪个贵」。
-            if (LoginProviders.QODER.equals(channel.loginType)
-                    || LoginProviders.QODER_CN.equals(channel.loginType)) {
-                channel.modelSpecs.putAll(LoginProviders.qoderBuiltinSpecs());
-            } else if (LoginProviders.RACCOON.equals(channel.loginType)) {
-                channel.modelSpecs.putAll(LoginProviders.raccoonBuiltinSpecs());
-            }
+            // ⚠ 统一走 applyBuiltinModels：它会按 loginType 选对区域规格。
+            // 原来这里调的是无参的 qoderBuiltinSpecs()（= 国际版），
+            // Qoder 中国版渠道会混进国际版规格。
+            LoginProviders.applyBuiltinModels(channel);
         }
     }
 

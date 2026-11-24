@@ -18,6 +18,14 @@ import java.util.List;
  */
 public class Channel {
 
+    /**
+     * CodeArts 会话标识的轮换周期：2 小时。
+     *
+     * <p>与华为云临时凭据（约 2 小时）同寿命：凭据换了、会话也换，看起来就是
+     * 「一个工作日里的正常使用」，而不是「一台设备永远一个会话」。
+     */
+    public static final long SESSION_ROTATE_MS = 2L * 60L * 60L * 1000L;
+
     /** 代理型：手动填 Key。 */
     public static final String KIND_PROXY = "proxy";
     /** 登录型：App 内登录后自动拿到凭据。 */
@@ -58,6 +66,18 @@ public class Channel {
     public long modelsUpdatedAt = 0L;
     /** 上次错误信息（仅展示用）。 */
     public String lastError = "";
+
+    /**
+     * 用户拖拽排出来的名次：**1 起**，{@link ChannelOrder#UNSET}(0) = 没排过。
+     *
+     * <p>为什么存名次而不是存一个 id 数组：名次跟着渠道走，
+     * 渠道被删除 / 重新登录覆盖时不需要额外维护一份「顺序表」，
+     * 也不会出现「顺序表里有个已经不存在的 id」这种脏数据。
+     *
+     * <p>命名冲突注意：这个字段叫 order，名字短、容易和字符串排序混淆 ——
+     * 它只表示列表位置，不参与任何业务逻辑（网关路由与模型清单都不看它）。
+     */
+    public int order = ChannelOrder.UNSET;
 
     /**
      * 界面标题：`渠道名 · 昵称`，**昵称与渠道名相同时不重复拼接**。
@@ -121,8 +141,48 @@ public class Channel {
     public long refreshExpiresAt = 0L;
     /** ZCode 的 zcode JWT（与业务 access_token 分开存）。 */
     public String zcodeJwt = "";
+    /**
+     * ZCode 的稳定设备标识（`X-Device-Mid`）。
+     *
+     * <p>为什么必须存下并在每次请求原样重发：`zcode.z.ai` 的 plan 通道
+     * 会按设备指纹做风控，官方客户端**首次生成后永久复用**同一个 UUIDv4。
+     * 逐请求随机会被判成「异常设备」——表现是能登录、但聊天与额度请求
+     * 稳定 401/3007，且报错里看不出原因。
+     *
+     * <p>老版本渠道里这个字段是空的，读入时按 id 补一个并落盘
+     * （见 {@link #fromJson}）：换 id 会让上游认为换了设备，所以只在
+     * 缺失时生成一次，之后永远复用。
+     */
+    public String deviceMid = "";
     /** Raccoon 的组织标识（个人账号为空串，但客户端总是发这个头）。 */
     public String officeIdentity = "";
+    /**
+     * CodeArts 的会话标识（`Chat-Id` / `Session-Id`）。
+     *
+     * <p>为什么必须稳定：上游按这组标识算「一个会话」，并限制**每账号 3 个
+     * 并发会话**。早期版本每个请求随机生成 → 每个请求各算一个新会话，两三个
+     * 客户端并发就会撞上限（表现为莫名 429，但额度充足）。
+     *
+     * <p>用固定值也有代价：会话长期不换，上游侧的上下文缓存会一直增长。
+     * 所以每 {@link #SESSION_ROTATE_MS} 换一次（2 小时，与临时凭据同时长）。
+     */
+    public String sessionId = "";
+    /** sessionId 的生成时间（毫秒），用于定期轮换。 */
+    public long sessionAt = 0L;
+
+    // —— 反封号：单渠道覆盖 ——
+    /**
+     * 反封号档位：空串 = 跟随全局；`off` = 不保护；`relaxed` = 更宽松；
+     * `conservative` = 更保守。
+     */
+    public String guardLevel = "";
+    /**
+     * 每日请求上限：0 = 按档位；-1 = 不限；>0 = 自定义次数。
+     *
+     * <p>客户端的重试循环是烧额度、触发风控的头号原因，所以这个上限是硬闸门：
+     * 到点直接拒绝，不再向上游发任何请求。
+     */
+    public int guardDailyCap = 0;
 
     // —— 华为 CodeArts（华为云临时凭据 + AK/SK 签名）——
     //
@@ -143,14 +203,135 @@ public class Channel {
     /** 当前可用的模型清单：缓存优先，其次手动，去重。 */
     /** 渠道提供的**全部**模型（含被关掉的），去重。 */
     public List<String> allModels() {
-        List<String> out = new ArrayList<>();
+        // 用 LinkedHashSet 去重：原来是 `out.contains()` 逐条查，模型多时是 O(n²)，
+        // 而这个方法在路由热路径上（每条请求至少一次）。
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
         for (String m : cachedModels) {
-            if (m != null && !m.trim().isEmpty() && !out.contains(m.trim())) out.add(m.trim());
+            if (m != null) {
+                String t = m.trim();
+                if (!t.isEmpty()) seen.add(t);
+            }
         }
         for (String m : manualModels) {
-            if (m != null && !m.trim().isEmpty() && !out.contains(m.trim())) out.add(m.trim());
+            if (m != null) {
+                String t = m.trim();
+                if (!t.isEmpty()) seen.add(t);
+            }
         }
-        return out;
+        return new ArrayList<>(seen);
+    }
+
+    // -----------------------------------------------------------------------
+    // 模型别名索引（路由热路径）
+    // -----------------------------------------------------------------------
+
+    /**
+     * 模型 id / 展示名的索引：小写别名 → 内部 id。
+     *
+     * <h3>为什么需要它</h3>
+     *
+     * <p>路由（裸模型 id → 渠道）与「真实名 → 内部 key」的解析**每条请求都会走**，
+     * 而原来的实现是三重线性扫描：{@code allModels()} 每次新建列表并逐条
+     * {@code contains} 去重（O(n²)），再对每个 id 调 {@code displayNameOf}
+     * （内部又查一次 Map + 静态表，大小写不敏感的回退还是 O(表大小)）。
+     * 渠道模型多的时候，单条请求就要做上千次字符串比较。
+     *
+     * <p>现在改成**一次性建索引**：键是小写别名（内部 id、展示名、规格名），
+     * 值统一是内部 id。命中即 O(1)。
+     *
+     * <h3>失效</h3>
+     *
+     * <p>索引以「模型清单签名」为版本（{@link #modelIndexSignature()}）：
+     * 清单或规格一变签名就变，下一次查询自动重建。缓存对象本身可由
+     * {@link ChannelCache} 长期持有，不需要额外的失效回调。
+     *
+     * <p>语义与原实现保持一致：精确 id 由调用方先判；索引覆盖
+     * 展示名精确 / 大小写不敏感。别名冲突时**内部 id 优先**
+     * （先写入者赢），这与「精确 id 最可信」的直觉一致。
+     */
+    private ModelIndex modelIndex;
+
+    /** 索引与其签名打包成不可变对象，避免两个字段分开更新造成「新表配旧签名」。 */
+    private static final class ModelIndex {
+        final String sig;
+        /** 小写别名 → 内部 id。 */
+        final java.util.Map<String, String> aliases;
+        /** 内部 id 的**原样**集合（用于「精确命中内部 id」的 O(1) 判定）。 */
+        final java.util.Set<String> exactIds;
+
+        ModelIndex(String sig, java.util.Map<String, String> aliases, java.util.Set<String> exactIds) {
+            this.sig = sig;
+            this.aliases = aliases;
+            this.exactIds = exactIds;
+        }
+    }
+
+    /**
+     * 模型清单的「版本签名」：任何影响别名的输入变化都会让它变。
+     *
+     * <p>不做深比较（那和扫描一样贵），只拼几个廉价的不变量：
+     * 缓存条数、手动条数、规格条数、禁用条数，以及上一次刷新时间戳。
+     * 任何一个变了就重建 —— 覆盖了项目内所有会改变别名的写路径
+     * （刷新模型、勾选开关、手动加模型、规格回写）。
+     */
+    private String modelIndexSignature() {
+        return cachedModels.size() + "/" + manualModels.size() + "/"
+                + modelSpecs.size() + "/" + disabledModels.size() + "/" + modelsUpdatedAt;
+    }
+
+    /** 小写别名索引（必要时重建）。字段非 volatile：竞态下最坏只是多建一次。 */
+    private ModelIndex aliasIndex() {
+        String sig = modelIndexSignature();
+        ModelIndex cur = modelIndex;
+        if (cur != null && sig.equals(cur.sig)) return cur;
+
+        java.util.Map<String, String> built = new java.util.HashMap<>();
+        java.util.Set<String> exact = new java.util.HashSet<>();
+        List<String> all = allModels();
+        // 先落内部 id：保证「id 命中」优先于「展示名命中」
+        for (String id : all) {
+            exact.add(id);
+            putAlias(built, id, id);
+        }
+        for (String id : all) {
+            putAlias(built, displayNameOf(id), id);
+            ModelSpec spec = modelSpecs.get(id);
+            if (spec != null) putAlias(built, spec.name, id);
+        }
+        ModelIndex next = new ModelIndex(sig, built, exact);
+        modelIndex = next;
+        return next;
+    }
+
+    /** 只在键有效且**尚未被占用**时写入（保证优先级：先写者赢）。 */
+    private static void putAlias(java.util.Map<String, String> idx, String alias, String id) {
+        if (alias == null) return;
+        String key = alias.trim().toLowerCase(java.util.Locale.ROOT);
+        if (key.isEmpty()) return;
+        if (!idx.containsKey(key)) idx.put(key, id);
+    }
+
+    /**
+     * 由**展示名**反查内部模型 id（路由用）。
+     *
+     * <p>客户端拿到的是真实名（`Qwen3.7-Plus`），但它回传时要能找回
+     * `qmodel` 才能发请求。这里做反向映射。
+     *
+     * <p>匹配规则：先精确匹配 id，再精确匹配展示名，最后忽略大小写匹配。
+     * 匹配不到返回 null（调用方再走别的兜底）。
+     *
+     * <p>性能：两条路径都是 O(1)（精确 id 走 Set、别名走 Map），
+     * **不存在线性兜底**。
+     */
+    public String resolveModelId(String requested) {
+        if (requested == null) return null;
+        String key = requested.trim();
+        if (key.isEmpty()) return null;
+        ModelIndex idx = aliasIndex();
+        // ① 精确命中内部 id（最常见路径）
+        if (idx.exactIds.contains(key)) return key;
+        // ② 索引：展示名精确 / 两者大小写不敏感
+        return idx.aliases.get(key.toLowerCase(java.util.Locale.ROOT));
     }
 
     /** 界面里该渠道的模型清单是否展开（仅内存态，不持久化）。 */
@@ -210,32 +391,18 @@ public class Channel {
     }
 
     /**
-     * 由**展示名**反查内部模型 id（路由用）。
+     * 生效的模型清单：`allModels()` 去掉被关掉的（保序）。
      *
-     * <p>客户端拿到的是真实名（`Qwen3.7-Plus`），但它回传时要能找回
-     * `qmodel` 才能发请求。这里做反向映射。
-     *
-     * <p>匹配规则：先精确匹配 id，再精确匹配展示名，最后忽略大小写匹配。
-     * 匹配不到返回 null（调用方再走别的兜底）。
+     * <p>用 HashSet 做禁用判定：原来是 `disabledModels.contains()` 逐条线性查，
+     * 而本方法同样在 `/v1/models` 与模型计数里被反复调用。
      */
-    public String resolveModelId(String requested) {
-        if (requested == null || requested.isEmpty()) return null;
-        List<String> all = allModels();
-        if (all.contains(requested)) return requested;
-        for (String id : all) {
-            if (requested.equals(displayNameOf(id))) return id;
-        }
-        for (String id : all) {
-            if (requested.equalsIgnoreCase(displayNameOf(id))) return id;
-            if (requested.equalsIgnoreCase(id)) return id;
-        }
-        return null;
-    }
-
     public List<String> effectiveModels() {
-        List<String> out = new ArrayList<>();
-        for (String m : allModels()) {
-            if (!disabledModels.contains(m)) out.add(m);
+        List<String> all = allModels();
+        if (disabledModels.isEmpty()) return all;
+        java.util.Set<String> off = new java.util.HashSet<>(disabledModels);
+        List<String> out = new ArrayList<>(all.size());
+        for (String m : all) {
+            if (!off.contains(m)) out.add(m);
         }
         return out;
     }
@@ -307,7 +474,16 @@ public class Channel {
             if (!uid.isEmpty()) o.put("uid", uid);
             o.put("refreshExpiresAt", refreshExpiresAt);
             o.put("zcodeJwt", zcodeJwt);
+            if (!deviceMid.isEmpty()) o.put("deviceMid", deviceMid);
             o.put("officeIdentity", officeIdentity);
+            if (!sessionId.isEmpty()) {
+                o.put("sessionId", sessionId);
+                o.put("sessionAt", sessionAt);
+            }
+            if (!guardLevel.isEmpty()) o.put("guardLevel", guardLevel);
+            if (guardDailyCap != 0) o.put("guardDailyCap", guardDailyCap);
+            // 拖拽排出来的名次；没排过就不写（保持老配置的体积）
+            if (order > ChannelOrder.UNSET) o.put("order", order);
             // CodeArts：临时凭据 + DPoP 私钥（续期必需，丢了得重新登录）
             if (!accessKeyId.isEmpty()) o.put("accessKeyId", accessKeyId);
             if (!secretAccessKey.isEmpty()) o.put("secretAccessKey", secretAccessKey);
@@ -353,7 +529,13 @@ public class Channel {
         c.uid = o.optString("uid", "");
         c.refreshExpiresAt = o.optLong("refreshExpiresAt", 0L);
         c.zcodeJwt = o.optString("zcodeJwt", "");
+        c.deviceMid = o.optString("deviceMid", "");
         c.officeIdentity = o.optString("officeIdentity", "");
+        c.sessionId = o.optString("sessionId", "");
+        c.sessionAt = o.optLong("sessionAt", 0L);
+        c.guardLevel = o.optString("guardLevel", "");
+        c.guardDailyCap = o.optInt("guardDailyCap", 0);
+        c.order = o.optInt("order", ChannelOrder.UNSET);
         c.accessKeyId = o.optString("accessKeyId", "");
         c.secretAccessKey = o.optString("secretAccessKey", "");
         c.securityToken = o.optString("securityToken", "");
@@ -374,6 +556,15 @@ public class Channel {
         }
         if (c.baseUrl.isEmpty() && LoginProviders.CODEARTS.equals(c.loginType)) {
             c.baseUrl = CodeArtsLogin.API_BASE;
+        }
+        // 迁移：ZCode 的 `deviceMid` 是后加的，老渠道没存 —— 读到时补一个。
+        //
+        // 为什么必须补而不是留空：上游按设备指纹做风控，缺这个头会被判成
+        // 「非官方客户端」，表现是聊天/额度稳定 401，且错误信息毫无指向性。
+        // 生成一次后随渠道落盘，之后永远复用同一个值
+        // （换 id 等于换设备，上游会重新判风险）。
+        if (LoginProviders.ZCODE.equals(c.loginType) && c.deviceMid.isEmpty()) {
+            c.deviceMid = ZcodeIdentity.newUuidV4();
         }
         return c;
     }

@@ -235,34 +235,44 @@ public final class Checkin {
             // 注意：不能只看 accessToken —— CodeArts 没有它，凭据是 AK/SK/security_token
             return Claim.of("failed", "尚未登录");
         }
+        // 反封号：签到与聊天打的是同一个账号。账号在冷却时**跳过**，
+        // 而不是照常请求 —— 被 3012 拦下后每个动作都在加重风控。
+        RiskGuard guard = RiskGuard.sharedOrNull();
+        if (guard != null) {
+            RiskGuard.Decision d = guard.background(channel);
+            if (!d.allowed) return Claim.of("paused", d.message);
+        }
+        Claim result;
         try {
             if (LoginProviders.WB_INTL.equals(channel.loginType)
                     || LoginProviders.WB_CN.equals(channel.loginType)) {
-                return claimWorkbuddy(channel);
+                result = claimWorkbuddy(channel);
+            } else if (LoginProviders.ZCODE.equals(channel.loginType)) {
+                result = claimZcode(channel);
+            } else if (LoginProviders.CODEARTS.equals(channel.loginType)) {
+                result = claimCodeArts(channel);
+            } else {
+                result = claimQoder(channel);
             }
-            if (LoginProviders.ZCODE.equals(channel.loginType)) {
-                return claimZcode(channel);
-            }
-            if (LoginProviders.CODEARTS.equals(channel.loginType)) {
-                return claimCodeArts(channel);
-            }
-            return claimQoder(channel);
         } catch (Exception e) {
-            return Claim.of("failed", "签到失败：" + String.valueOf(e.getMessage()));
+            result = Claim.of("failed", "签到失败：" + String.valueOf(e.getMessage()));
         }
+        // 反封号：签到撞到风控也要让引擎知道 —— 否则签到被 3012 拦了、
+        // 聊天还在全速发，同一个账号两头来撞。成功则让连续风控计数衰减；
+        // 「没有签到活动」这类良性结果两边都不动。
+        if (guard != null) {
+            if (result.isSuccess()) {
+                guard.onSuccess(channel);
+            } else if ("failed".equals(result.kind)) {
+                guard.markFailure(channel, result.message);
+            }
+        }
+        return result;
     }
 
     // -----------------------------------------------------------------------
     // WorkBuddy
     // -----------------------------------------------------------------------
-
-    private static String wbHost(Channel channel) {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        String host = channel.domain != null && !channel.domain.isEmpty()
-                ? channel.domain
-                : (spec == null ? "copilot.tencent.com" : spec.apiDomain);
-        return host;
-    }
 
     /**
      * WorkBuddy 基址（生产恒为 `https://{登录域名}`）。
@@ -275,7 +285,14 @@ public final class Checkin {
 
     private static String wbBaseUrl(Channel channel) {
         if (workbuddyBaseUrlOverride != null) return workbuddyBaseUrlOverride;
-        return "https://" + wbHost(channel);
+        // 走统一的 hostBase：domain 可能自带协议（用户粘贴的 JSON），
+        // 直接拼 "https://" 会得到 `https://https://…`。
+        String fallback = "copilot.tencent.com";
+        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
+        if (spec != null && spec.apiDomain != null && !spec.apiDomain.isEmpty()) {
+            fallback = spec.apiDomain;
+        }
+        return LoginProviders.hostBase(channel, fallback);
     }
 
     private static Status statusWorkbuddy(Channel channel) throws java.io.IOException {
@@ -411,9 +428,7 @@ public final class Checkin {
     // -----------------------------------------------------------------------
 
     private static String qoderOpenApi(Channel channel) {
-        return LoginProviders.QODER.equals(channel.loginType)
-                ? "https://openapi.qoder.sh"
-                : "https://openapi.qoder.com.cn";
+        return LoginProviders.qoderOpenApiBase(channel.loginType);
     }
 
     /** Qoder 活动接口要桌面端身份头，否则活动不下发。 */
@@ -557,38 +572,13 @@ public final class Checkin {
      * <p>`platform` 用 `android-arm64`：客户端原值是
      * `${process.platform}-${process.arch}`，手机上报成 android 才符合事实。
      */
-    private static String zcodeBase(Channel channel) {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        return spec == null ? "https://zcode.z.ai" : spec.endpoint;
-    }
-
-    /** ZCode 客户端的版本号（上游会校验）。 */
-    public static final String ZCODE_APP_VERSION = "3.17.2";
-
-    /** ZCode 的客户端平台标识。 */
-    public static final String ZCODE_PLATFORM = "android-arm64";
-
-    /** ZCode 请求头（billing 接口都要这三样）。 */
-    private static String[][] zcodeHeaders() {
-        return new String[][]{
-                {"X-ZCode-App-Version", ZCODE_APP_VERSION},
-                {"X-Platform", ZCODE_PLATFORM},
-        };
-    }
 
     /**
-     * 取 ZCode 的**正确令牌**用于 zcode-plan 接口。
+     * 取「该渠道实际会用的 zcode-plan 令牌」，包成一个只带该令牌的副本。
      *
-     * <p>⚠ ZCode 有两个令牌，用错就稳定 401（实测确认）：
-     * <pre>
-     * accessToken = bigmodel 业务令牌 → 调 billing 返回 401
-     * zcodeJwt    = zcode-plan 令牌   → 调 billing 返回 200   ← 要的是这个
-     * </pre>
-     * 之前直接用 `channel` 发请求（内部取 accessToken），于是签到和额度
-     * 全部 401 —— 表现就是「重新登录也没用」，因为问题不在登录，在取错了字段。
-     *
-     * <p>老版本登录的渠道 `zcodeJwt` 可能为空，用
-     * {@link Credits#pickZcodeJwtFromAccess} 从 accessToken 里再认一次。
+     * <p>⚠ 仅供**调试探针**使用（`verify/com/wbgateway/ZcodeTokenProbe`）。
+     * 生产路径不要用：billing 接口需要的是**整套客户端身份头**
+     * （见 {@link ZcodePlan#authHeaders}），只带一个令牌会被判成非官方客户端。
      */
     static Channel zcodeAuth(Channel channel) {
         Channel auth = new Channel();
@@ -601,36 +591,60 @@ public final class Checkin {
             }
         }
         auth.accessToken = token == null ? "" : token;
+        auth.deviceMid = channel == null ? "" : channel.deviceMid;
         return auth;
     }
 
     /**
-     * 拉一次可领套餐列表。
+     * 拉一次可领套餐列表（**两个来源合并**）。
      *
-     * @return 可领套餐 id 列表（空表示当前没有可领的）
+     * <p>⚠ 上游在**两处**发额度，只看一处会漏：
+     * <ul>
+     *   <li>`billing/preview` → `data.previews[]`：常规活动；</li>
+     *   <li>`marketing/touch` → `data.deliveries[]`：**横幅类活动**，
+     *       客户端左下角那个「每天可领」的弹窗就走这条。</li>
+     * </ul>
+     * 实测（用户账号 2026-11-14）：preview 返回空，但账号里已有
+     * `ZCODE WEEKEND BUILD` —— 它就是横幅活动，**只在 touch 里**。
+     * 老实现只查 preview，于是「每天能领的额度」永远显示「没有可领」。
+     *
+     * <p>另外曾经读 `data.plans[]`（正确字段是 `previews[]`），字段名错 →
+     * 永远空列表 → 一键签到静默什么都不做。协议细节见 {@link ZcodePlan}。
+     *
+     * @return 可领套餐 id 列表（空表示确实没有可领的）
      */
     static java.util.List<String> zcodeClaimablePlanIds(Channel channel) throws java.io.IOException {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        if (spec == null) return new java.util.ArrayList<>();
-        String url = zcodeBase(channel) + "/api/v1/zcode-plan/billing/preview"
-                + "?app_version=" + urlEncodePath(ZCODE_APP_VERSION)
-                + "&platform=" + urlEncodePath(ZCODE_PLATFORM);
-
-        JSONObject resp = LoginProviders.requestJsonWithHeaders("GET", url, spec, zcodeAuth(channel),
-                null, TIMEOUT_MS, zcodeHeaders());
         java.util.List<String> out = new java.util.ArrayList<>();
-        int code = resp.optInt("code", 0);
-        if (resp.has("code") && code != 0) return out;
-        JSONObject data = resp.optJSONObject("data");
-        JSONArray plans = data == null ? null : data.optJSONArray("plans");
-        if (plans == null) return out;
-        for (int i = 0; i < plans.length(); i += 1) {
-            JSONObject plan = plans.optJSONObject(i);
-            if (plan == null) continue;
-            String id = plan.optString("plan_id", "");
-            if (!id.trim().isEmpty() && !out.contains(id.trim())) out.add(id.trim());
+
+        // 两个来源**各自独立尝试**：任一失败不阻断另一个。
+        // 横幅才是日常额度的来源，preview 挂了也不能因此认定「没有可领」。
+        java.io.IOException firstError = null;
+
+        try {
+            collectPlanIds(ZcodePlan.fetchPreviews(channel), out);
+        } catch (java.io.IOException e) {
+            firstError = e;
         }
+
+        try {
+            collectPlanIds(ZcodePlan.fetchBannerPreviews(channel), out);
+        } catch (java.io.IOException e) {
+            if (firstError == null) firstError = e;
+        }
+
+        // 两条都失败、且一个都没拿到 → 才算真失败（把原因带出去）
+        if (out.isEmpty() && firstError != null) throw firstError;
         return out;
+    }
+
+    /** 把一批可领计划去重后并入 {@code out}。 */
+    private static void collectPlanIds(java.util.List<ZcodePlan.Preview> previews,
+                                       java.util.List<String> out) {
+        if (previews == null) return;
+        for (ZcodePlan.Preview p : previews) {
+            if (p == null || p.planId.isEmpty()) continue;
+            if (!out.contains(p.planId)) out.add(p.planId);
+        }
     }
 
     private static Status statusZcode(Channel channel) throws java.io.IOException {
@@ -664,47 +678,33 @@ public final class Checkin {
         }
         if (ids.isEmpty()) return Claim.of("already-claimed", "当前没有可领额度");
 
-        String url = zcodeBase(channel) + "/api/v1/zcode-plan/billing/claim";
         int claimedNow = 0;
+        int alreadyCount = 0;
         String lastFail = "";
         for (String planId : ids) {
-            JSONObject body = new JSONObject();
+            ZcodePlan.ClaimResult r;
             try {
-                body.put("plan_id", planId);
-            } catch (Exception ignored) {
-            }
-            JSONObject resp;
-            try {
-                resp = LoginProviders.requestJsonWithHeaders("POST", url, spec, zcodeAuth(channel),
-                        body.toString(), TIMEOUT_MS,
-                        new String[][]{{"X-ZCode-App-Version", ZCODE_APP_VERSION},
-                                {"X-Platform", ZCODE_PLATFORM},
-                                {"Content-Type", "application/json"}});
+                r = ZcodePlan.claim(channel, planId);
             } catch (java.io.IOException e) {
                 lastFail = e.getMessage();
                 continue;
             }
-            int code = resp.optInt("code", -1);
-            if (code != 0) {
-                String msg = resp.optString("msg", "");
-                lastFail = msg.isEmpty() ? "业务码 " + code : msg;
-                continue;
+            if (r.claimed()) {
+                claimedNow += 1;
+            } else if ("already".equals(r.kind)) {
+                // 「已经领过」不是失败：报成失败会让用户以为领取坏了
+                alreadyCount += 1;
+            } else {
+                lastFail = r.message;
             }
-            JSONObject data = resp.optJSONObject("data");
-            JSONObject plan = data == null ? null : data.optJSONObject("plan");
-            if (plan == null) {
-                lastFail = "领取响应缺少 plan";
-                continue;
-            }
-            claimedNow += 1;
         }
 
         if (claimedNow > 0) {
-            Claim c = Claim.of("claimed", claimedNow > 1
+            return Claim.of("claimed", claimedNow > 1
                     ? "已领取 " + claimedNow + " 个额度包"
                     : "已领取额度");
-            return c;
         }
+        if (alreadyCount > 0) return Claim.of("already-claimed", "这个额度已经领过了");
         return Claim.of("failed", lastFail.isEmpty() ? "领取失败" : lastFail);
     }
 

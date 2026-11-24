@@ -197,33 +197,6 @@ public final class ModelSpec {
      * <p>Qoder 用 `key` 作模型 id、`id` 作展示名（注意是**反的**）；
      * `isVL` 表示多模态；`effortLevels` 是档位数组。
      */
-    public static ModelSpec fromQoder(JSONObject e) {
-        ModelSpec s = new ModelSpec();
-        if (e == null) return s;
-        // Qoder: id 是展示名（如 "Qwen3.8-Max"），key 才是调用用的 id
-        s.name = e.optString("id", "");
-        if (s.name.isEmpty()) s.name = e.optString("name", "");
-        s.contextWindow = e.optInt("maxInputTokens", 0);
-        if (s.contextWindow <= 0) s.contextWindow = e.optInt("defaultContextWindow", 0);
-        s.supportsImages = e.optBoolean("isVL", false);
-        s.priceFactor = e.optDouble("priceFactor", 0);
-        s.free = e.optBoolean("isFree", false);
-        // Qoder 用价格倍率表达同一件事，统一成 `xN` 形态
-        if (s.priceFactor > 0) s.creditRate = formatRate(s.priceFactor);
-        else if (s.free) s.creditRate = "x0";
-        // isReasoning 为真但 effortLevels 为空 → 是推理模型但不带档位（如实记一个 default）
-        boolean reasoning = e.optBoolean("isReasoning", false);
-        org.json.JSONArray arr = e.optJSONArray("effortLevels");
-        if (arr != null) {
-            for (int i = 0; i < arr.length(); i += 1) {
-                String lv = arr.optString(i, "").trim();
-                if (!lv.isEmpty()) s.efforts.add(lv);
-            }
-        }
-        if (s.efforts.isEmpty() && reasoning) s.efforts.add("default");
-        return s;
-    }
-
     /** 该规格是否含任何有用信息。 */
     /**
      * 浅拷贝（`efforts` 另建一份，避免共享列表被改）。
@@ -368,14 +341,6 @@ public final class ModelSpec {
             sb.append("免费");
         }
         return sb.toString();
-    }
-
-    /** 规格行 + 倍率（同一行，界面放得下；倍率没给就不加）。 */
-    public String specLineWithRate() {
-        String base = specLine();
-        String rate = creditRateLabel();
-        if (rate.isEmpty()) return base;
-        return base.isEmpty() ? rate : base + " · " + rate;
     }
 
     /** 序列化（存进 Channel 的 JSON）。 */

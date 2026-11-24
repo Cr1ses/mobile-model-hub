@@ -85,16 +85,17 @@ OpenAI 兼容上游，聚合成 **1 个端点**，供同一部手机上的其他
 
 > 如果只显示「当前没有可用地址」，说明手机没连 Wi-Fi 也没开 USB 共享。
 
-## 界面：底部四分类
+## 界面：底部五分类 + 一套手写的视觉系统
 
-底部固定导航把界面拆成四页，每页只放一件事：
+底部浮动导航把界面拆成五页，每页只放一件事：
 
 | 分类 | 内容 |
 |---|---|
-| **首页** | 网关状态、启动/停止、Base URL 与 API Key（可复制）、运行日志 |
+| **首页** | 网关状态（hero 卡）、启动/停止、接入配置（Base URL / API Key 可复制）、反封号入口、运行日志 |
 | **账号** | 七个平台的登录入口、积分、签到（含「一键签到」）、**打开官网登录页** |
 | **渠道** | 已配置渠道列表、每个渠道的模型开关、添加 API Key 渠道 |
-| **设置** | 监听端口、是否允许局域网访问 |
+| **防护** | 保护档位、多 Key 轮换、按渠道的节奏与冷却、最近风控事件 |
+| **设置** | 监听端口、是否允许局域网访问、后台保活、关于 |
 
 > 之前是五张卡片竖着排，手机上要滑两三屏才能摸到「设置」，日志几乎没人翻到底。
 > 分类之后每个页面都能一眼看完。
@@ -104,6 +105,60 @@ OpenAI 兼容上游，聚合成 **1 个端点**，供同一部手机上的其他
 - **切页会重建该页视图，并立刻填一次数据**（只建骨架不填数据的话，
   切过去只看到标题和说明文字，列表是空的 —— 这个坑踩过一次）；
 - **日志存在内存缓冲里**，不在「首页」时写入的日志不会丢，切回去会回填。
+
+### 视觉系统（`Ui.java`）
+
+界面全部是手写 View，没有 Material Components 依赖。**「高级感」被落成四条可执行的规则**，
+而不是靠感觉调色：
+
+| 规则 | 做法 | 为什么 |
+|---|---|---|
+| **表面有光的方向** | 卡片是自上而下的微渐变 + 顶部 1px 高光丝（自定义 `Ui.Surface`） | 平色卡片在深色底上永远是「贴纸」；有受光面才像有厚度的材质 |
+| **层级靠明度，不靠描边** | 背景 `BG` < 凹陷面 `SUNKEN` < 卡片 `SURFACE_TOP` | 原来所有区块都靠 1px 描边区分，结果一堆同样重要的框，眼睛不知道先看哪 |
+| **字号对比拉开** | 页面标题 30sp 细体、指标数字 26sp 细体、正文 14sp、说明 12sp | 原来 12/13/14/15/18 五档挤在一起，等于没有层级 |
+| **颜色只做语义** | 强调色只出现在「可操作」与「状态」上，装饰不用彩色 | 彩色一多，深色界面立刻变成工具仪表盘 |
+
+具体落点：
+
+- **hero 卡**：运行中时带青绿角落辉光 + 绿色描边，停止时回到中性表面 ——
+  不用读文字就知道在不在跑；
+- **浮动导航**：圆角 22dp 的玻璃条，不再贴屏幕底边（贴底实色条是「工具」，
+  浮起圆角是「产品」），内容可以滚到它下面；
+- **指标格**：三个数字装进凹陷小格，阅读顺序从「一堆文字」变成「三块仪表」；
+- **日志**：终端风格面板（更暗的底 + 青色描边 + 等宽字），一眼是控制台；
+- **状态胶囊**：圆点 + 文字 + 描边三处一起换色，是「活的」指示器。
+
+**一个被修掉的真 bug**：API Key 有 44 字符，原来自适应字号在
+`LinearLayout + weight=1` 里**根本不缩**（第一次测量拿不到确定宽度），
+最后靠父容器裁掉尾巴 —— 截图里看起来就是「Key 少了 2 位」，极像复制不全。
+现在用 `Ui.monoFit()` 自己二分测量字号，从 13sp 缩到 8sp，保证完整显示。
+
+## 渠道排序：默认固定顺序 + 长按拖动自定义
+
+「渠道」页的渠道有两种排列方式，**都不依赖存储数组的顺序**（否则同一份配置
+在两台设备上、或删掉再登录回来，顺序都会变）：
+
+| 状态 | 规则 |
+|---|---|
+| **默认顺序**（没拖过） | 登录型渠道在前，按平台固定序列（WorkBuddy 国际版 → 国内版 → Qoder → Qoder 中国版 → ZCode → Raccoon → CodeArts，取自 `LoginProviders` 的注册顺序）；代理型渠道在后；同类内按 id 排 |
+| **自定义顺序**（拖过） | 按每个渠道的 `order`（1..n）排；没排过的新渠道 `order=0`，**排在最后** —— 新加的东西在后面，且不会冲掉用户排好的顺序 |
+
+**怎么拖**：每张渠道卡片右侧有一条六点把手（`⋮⋮`）。**长按**它（320ms）后
+上下拖动即可，越过的卡片会自动让位；松手即落盘，重启仍然保持。
+
+两个实现要点：
+
+- **一个渠道 = 一个子 View**。拖拽要按下标算落点，中间若夹着分隔线这类兄弟
+  View，下标就和渠道对不上 —— 那正是「拖到一半跳位」的来源。因此渠道页改成
+  每张卡独立（顺带也比原来「一张大卡里塞一堆行」更好读）。
+- **必须在 `ACTION_DOWN` 就 `requestDisallowInterceptTouchEvent(true)`**：
+  外层是 `ScrollView`，它在手指移动超过阈值时会拦截手势并给把手发
+  `ACTION_CANCEL`。少了这一句的表现是「按住把手上下拖，列表滚了，卡片没动」——
+  在模拟器上实测到过，也是这一版唯一一个「做完发现不能用」的坑。
+
+排序逻辑（`ChannelOrder`）是纯 Java、零 Android 依赖，由
+`verify/VerifyChannelOrder.java` 的 30 项断言锁住：默认顺序确定、自定义优先、
+新渠道排最后、同名额有兜底、落盘编号从 1 开始且连续。
 
 ## 登录平台账号
 
@@ -261,6 +316,9 @@ poll code: 11217 | msg: login ing...
 2. 打开 {authBase}/device/selectAccounts
       ?challenge=…&challenge_method=S256&nonce=…&machine_id=…&client_id=…
    → 未登录时 302 到 /users/sign-in（实测确认）
+   ⚠ 登录弹窗里的「打开登录页」打开的就是**这个带 state 的授权页**（与 WorkBuddy
+   打开设备码 authUrl 同一设计），不是官网 /users/sign-in —— 官网登录与 App 的
+   会话无关，轮询永远等不到结果。底部按钮只有「关闭」，登录完成由轮询自动收尾
 3. 轮询 {openApiBase}/api/v1/deviceToken/poll
       ?nonce=…&verifier=…&challenge_method=S256
    → 未完成：HTTP 404        ← 这是**正常等待**，不是错误
@@ -448,7 +506,7 @@ ccg1gcc · 模型 1 个
 | Qoder / Qoder 中国版 | `GET /sash/api/v2/me/usage` | 头需 `Cosy-ClientType: 10`；企业账号不显示 |
 | Raccoon（商汤） | `GET /api/web/points/v1/balance` | 分奖励 / 每日 / 会员 / 充值四项 |
 | 华为 CodeArts | `GET /snap-manager/v1/statistics/plugin` | AK/SK 签名；`usageTotalPackageCredit` 是总积分，另带套餐名与重置日 |
-| ZCode（智谱） | `GET /api/v1/zcode-plan/billing/current` | 额度（token）口径，不是积分；要 `zcodeJwt` 而不是 `accessToken` |
+| ZCode（智谱） | `GET /api/v1/zcode-plan/billing/balance` | 额度（token）口径，不是积分；要 `zcodeJwt` 而不是 `accessToken`。**必须是 `balance` 不是 `current`**：`current` 只描述订阅方案，对只有免费 Start Plan 的账号返回 `{"code":0}` 无 data，看起来像「额度 0」 |
 | API Key 渠道 | — | 没有积分概念 |
 
 **两个实现细节**：
@@ -588,6 +646,36 @@ API Key   ：（App 首页显示的 Key，首次启动生成后固定）
 模型 id 规则：`<渠道id>:<模型>` 明确指定；裸 `<模型>` 在恰好一个渠道提供它时
 自动路由，多个渠道都有则报错要求加前缀。`GET /v1/models` 列出全部。
 
+### 端点清单
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/v1/chat/completions`（也接受不带 `/v1`） | 主转发：流式 / 非流式都支持，工具调用透传 |
+| `GET` | `/v1/models` | 全部渠道模型（id 用真实名，另附 `upstream_id`） |
+| `GET` | `/v1/models/{id}` | **单模型查询**：OpenAI SDK 的 `models.retrieve` 与 OpenWebUI / LibreChat 选模型后会探它，缺了会让模型「列得出但选不中」 |
+| `GET` | `/v1` | 接入信息（`base_url` + 端点清单 + 渠道/模型计数）；**不回显 API Key** |
+| `GET` | `/` · `/health` | 状态页（HTML）／健康检查；这两个**不需要** Key |
+| `POST` | `/v1/embeddings` · `/images/generations` · `/audio/*` · `/rerank` | 明确回 **501**：网关不代理这些。回 404 会让人以为 Base URL 填错了 |
+| `OPTIONS` | 任意 | CORS 预检（204） |
+
+### 协议细节（这些错一个字节就会表现为「说不清哪里不对」）
+
+- **非流式响应带精确 `Content-Length`**：收全后才发，客户端不必等连接关闭；
+  上游声明了长度却少给字节时会回 `502 upstream_truncated`，而不是让客户端拿半截
+  JSON 去解析（那样报出来的错会指向「格式非法」）。
+- **流式响应每块 flush**：SSE 的价值就是逐字出现；顺带对服务端 socket 关了
+  Nagle（`TCP_NODELAY`），否则小包会被攒起来。
+- **请求体支持 `Transfer-Encoding: chunked`**：部分 HTTP 库在不知道长度时自动
+  用 chunked；以前会被当成空体、回 400「body is not JSON」。
+- **请求体超上限回 413**（不是直接断连接 —— 断裂在客户端看来是「connection reset」，
+  用户无从知道是请求太大）。
+- **鉴权用常量时间比较**：开了局域网访问后，`String.equals` 的「首个不同字节即返回」
+  理论上可以被逐字节试出来。
+- **发往上游的请求显式给 `Content-Length`**（定长流式模式）：不给时 JDK 退化成
+  chunked，个别企业网关（华为云 APIG 等）直接拒收。
+- **错误响应统一 `Retry-After`**：风控 / 限流回 429 并告知等多久，客户端才会真的退避
+  （回 502 会被当成服务端故障而立刻重试，等于催它继续撞）。
+
 ## 能力
 
 - **流式透传**：上游 SSE 按块边收边发，首字延迟与直连一致；
@@ -597,6 +685,10 @@ API Key   ：（App 首页显示的 Key，首次启动生成后固定）
 - **自动续期**：登录型渠道的 token 过期时自动 refresh（CodeArts 续的是华为云临时凭据）。
 - **协议归一**：客户端永远只说 OpenAI；ZCode 那种「上游只讲 Anthropic」的渠道，
   由网关双向翻译（见下）。
+- **流式转非流式的完整聚合**：只支持流式的上游（WorkBuddy）遇到 `stream:false`
+  时，网关把增量拼回一条 `chat.completion` —— **包括 `tool_calls`（按 index 拼接
+  参数分片）、`usage`、多候选各自的 `finish_reason`**。少了任一项，表现都是
+  「请求成功但没有动作 / 用量恒为 0」，比报错难查得多。
 
 ### 每个渠道的聊天协议（都不一样）
 
@@ -840,6 +932,145 @@ Qoder **没有模型目录端点**（实测：同一 token 调 `/sash/api/v1/me/
   表现为「规格存不进去」，其实产品代码没问题。
 
 这两个坑值得记住：**验证替身的行为要和目标平台一致**，否则会在错的地方找 bug。
+## ZCode：为什么曾经「什么都用不了」，以及怎么自查
+
+2026-11 的反馈是「ZCode 渠道无法使用、无法领取额度、看不到有多少免费额度、
+用不了免费额度」—— 四件事看着像四个 bug，实际是**三个独立错误叠在一起**，
+而且每个都**不抛异常**、只安静地返回空数据，所以界面上表现为「上游就是没有」。
+
+### 三个根因
+
+| 症状 | 根因 | 修法 |
+|---|---|---|
+| 看不到有多少免费额度 | 查的是 `billing/current`（订阅方案），免费桶实际在 `billing/balance`。`current` 对只有 Start Plan 的账号回 `{"code":0}` 且**没有 data**，于是永远算出「还剩 0」 | 改查 `balance`。**只认 `balances[]`**，见下方「5 亿显示成 10 亿」 |
+| 无法领取额度 | preview 的字段是 `data.previews[]`，老代码读 `data.plans[]` → 永远解析出空列表 → 一键签到**静默什么都不做**，界面还显示「当前没有可领额度」 | 读 `previews[]`，并兼容旧字段 |
+| 无法使用（聊天被拒） | ① 客户端身份头不全：缺 `X-Device-Mid`、`X-ZCode-Agent`、`X-Os-Category` 等，被判「非官方客户端」；② **设备号每请求随机** → 同一个令牌不断换设备 → 上游回 `3012 unusual activity`（风控） | 统一走 `ZcodeIdentity`；设备号按渠道落盘、不再随机 |
+
+另外两个隐性缺陷（不修也会一直失败）：
+
+- **版本号三处不一致**：`3.14.3`（登录）、`3.17.2`（额度）、线上实际 `3.18.2`。
+  领取活动有「客户端版本 ≥ 最低要求」的前置，版本低了 preview 恒空。
+  现在统一由 `ZcodeIdentity.appVersion()` 从**免鉴权**的 `client/configs` 拉取并缓存一天，
+  官方升版后不用重新发版；
+- **设备标识每次随机**：上游按 `X-Device-Mid` 做风控，官方客户端首次生成后永久复用。
+  现在按渠道落盘（`deviceMid`），老渠道读入时自动补一个，聊天/额度/领取复用同一个值。
+
+### 5 亿显示成 10 亿：同一笔额度被算了两次
+
+这是本渠道最容易写错、且**校验不出来**的一处 —— 因为它不报错，只是数字翻倍。
+
+上游在 `billing/balance` 的 `data` 里对**同一笔额度描述了两遍**：
+
+```json
+{
+  "plans": [{ "name": "ZCODE WEEKEND BUILD",
+    "entitlements": [{ "show_name": "GLM-5.3-Flash",
+                       "grant_units": 500000000,        ← 授予额（权益说明）
+                       "effective_at": 1794582000 }] }],
+  "balances": [{ "show_name": "GLM-5.3-Flash",
+                 "total_units": 500000000,             ← 实际余额（权威）
+                 "remaining_units": 491610418 }]
+}
+```
+
+`entitlements` 是**权益说明**（这一笔给了多少），`balances` 是**实际余额**
+（还剩多少）。它们是同一份额度的两种视图 —— 相加等于算了两遍，
+5 亿就变成 10 亿。
+
+**正确规则分两半，缺一不可**：
+
+| 情况 | 处理 |
+|---|---|
+| `balances[]` 非空 | 已生效的只用 `balances`；`entitlements` 里**已生效**的一律跳过 |
+| `entitlements` 里 **未生效**（`effective_at` 晚于服务端时间） | **无条件**收进 `pending`。因为 `balances` 只列当前生效的桶，未来到点的额度根本不在里面 —— 不收就会「刚领完显示还剩 0」 |
+| `balances[]` 为空 | 才退回用 `entitlements` 的 `grant_units` 当总额 |
+
+> ⚠ 这一步的验证必须用**真实响应原文**。我第一版验证时给 `balances` 手工补了
+> 一个并不存在的第二个桶，结果既掩盖了重复计数、又「验证通过」了 ——
+> 自造的样本只能证明代码符合自造的假设。现在的断言直接用线上原文：
+> `active.size() == 1` 且 `remaining == 491610418`。
+
+
+**显示层同样要注意**：剩余额度必须显示**精确值**（`499,505,037`），
+只压缩总额（`5亿`）。把剩余压成 `5亿` 会让「用掉了 100 万」从界面上消失，
+用户会以为额度没被扣 —— 这和一个真 bug 的观感是同等的。
+### 四类失败要分开说（`3012` 不是凭据问题）
+
+`zcode.z.ai` 的拒绝方式不止一种，**在界面上都显示成「用不了」**，
+但原因和解法完全不同。判断顺序必须是：先排除风控 → 再排除验证码 →
+再看是不是全链路都拒。
+
+| 上游响应 | 真正含义 | 正确处置 |
+|---|---|---|
+| `POST .../messages` → `405 {"code":3012,"msg":"request has been blocked due to unusual activity."}` | **风控**：设备指纹或请求频率异常 | 不是重登能解决的。本版已修设备号稳定性；若已触发，需**等几小时**自然冷却，期间重试会加重风控 |
+| `400 {"code":3007,...}` 或 `403` + `captcha` 头 | 要求人机验证 | 稍后重试，重登无效 |
+| `401` / `403`（无 captcha 字样） | 凭据失效或不是 plan 令牌 | 重新登录 |
+| `200` 但没有 `data` | 该端点本来就不描述免费桶（`current` 的情况） | 换 `balance` 端点 |
+
+> ⚠ 这一条是**实测踩出来的**：第一版把 `3012` 归因成「模型名或验证码」，
+> 方向完全错了。设备标识每请求随机（同一个令牌不断换设备号）是
+> 触发 `unusual activity` 最典型的原因。
+
+### 设备标识：必须落盘，不能再随机
+
+上游按 `X-Device-Mid` 认设备，官方客户端**首次生成后永久复用**。
+实现上有两个容易写错的地方，而且都**不会报错**：
+
+1. 只在内存里生成、忘了落盘 → 每次读渠道都得到新设备号；
+   （本地 JSON 里字段存在，但 `Config.channels()` 每次从原始 JSON 重新
+   `fromJson`，生成的 UUID 必须**回写**才有意义）
+2. 落了盘但每次请求重新生成 → 同样等于每请求换设备。
+
+现在的做法：`Channel.fromJson` 仅在缺失时补一个，`Config.channels()`
+检测到"内存值与原始 JSON 不一致"就一次性写回（`commit`，不是 `apply`）。
+
+设备号按渠道落盘后**终身复用**，正常使用中不再有「抖动」一说；
+老版本升级到本版会保留已有值（缺失才补一个）。
+
+### 诊断按钮已移除（精简）
+
+早期版本在 ZCode 行下放了一个「诊断」按钮，逐条打印每跳的原始请求与响应 ——
+那是排「六种失败长得一模一样」这个坎的专用工具。设备号落盘、版本号自动跟随、
+`balance`/`previews[]` 字段修正之后，这几类失败在产品层已经各自有了**可直读的状态**：
+
+- 凭据失效 → 「账号」页该渠道显示「未登录 / 已失效」，重新登录即可；
+- 没有可领额度 → 签到行如实显示「当前没有可领额度」（正常状态，不是故障）；
+- 被风控 / 限流 → 「防护」页该渠道显示冷却与最近风控原因（事件跨重启保留）；
+- 网关转发层错误 → 首页「运行日志」逐条记录。
+
+自助排查用这四处就够了，界面上不再保留一个会主动往上游发请求的按钮。
+
+### 三处容易踩的协议细节
+
+1. **两个令牌别用错**：`accessToken` 是 bigmodel 业务令牌，调 `zcode-plan` 接口会 401；
+   要的是 `zcodeJwt`。老渠道没存 `zcodeJwt` 的，按 JWT 载荷特征
+   （含 `user_id` + `token_version`）再认一次；
+2. **模型清单来自 `startPlanPreview`，但额度不只这一个来源**：
+   `client/configs` 的 `startPlanPreview.entitlements[].showName` 给出
+   `GLM-5.3` / `GLM-5.3-Flash`，那是**体验套餐**（新账号前 5 天，
+   300 万 + 500 万/日）覆盖的模型。
+   ⚠ 别把它和「每天左下角领的 3 亿」混成一笔 —— 那是**另一套**，
+   由横幅活动（`marketing/touch`）发放，计划名按活动变（周末叫
+   `ZCODE WEEKEND BUILD`，工作日是别的名字）。
+   代码**不要按计划名判断**，只按接口与 `claim_zcode_plan` 按钮识别；
+   上游模型名**大小写敏感**，且**必须按线上配置取、不要写死**；
+3. **`401` 不一定是凭据问题**：`3007` / `403+captcha` 是验证码挑战、
+   `3012` 是风控 —— 见上面那张表。判断顺序错了会把用户带偏：
+   让人反复重新登录，而真正的原因一次都没被消除。
+
+> ⚠ 这一节曾被同一个错误污染两次：**把「provider 支持列表」当成
+> 「免费额度覆盖范围」**。`zcode-builtin-production-43.json` 里
+> `builtinModelIds` 是 `GLM-5.3-Flash / GLM-5.2 / GLM-5-Turbo`，
+> 那是「这个 provider 可能提供哪些模型」；而当前账号的免费额度只有前两项。
+> 照抄它会把用户用不了的模型摆进清单。现在改为动态读 `startPlanPreview`，
+> 离线兜底也只用那两项。
+
+> 另一个同类坑：`client/configs` **不能带 `X-Platform: android-arm64`**，
+> 会返回 `400 / 3001 parameter error`（只认桌面平台或不传）。
+> 症状是「模型清单为空、验证码参数读不到」，完全看不出是平台头导致的。
+
+---
+
 ## 每日签到（自动）
 
 登录成功的渠道会自动领每日免费额度，**不需要手动点**：每次打开 App（或新登录一个渠道）
@@ -849,7 +1080,7 @@ Qoder **没有模型目录端点**（实测：同一 token 调 `/sash/api/v1/me/
 |---|---|---|
 | WorkBuddy 国际版 / 国内版 | 领每日积分 | `today_checked_in == false` 才领 |
 | Qoder / Qoder 中国版 | 领每日 100 Credits 活动 | 有 `CLAIM_BENEFIT` + `CLAIMABLE` 的活动才领 |
-| ZCode（智谱） | 领可领取的套餐额度 | preview 里有 `plan` 就领（领完自然变空，天然幂等） |
+| ZCode（智谱） | 领可领取的套餐额度 | `previews[]` 里有条目就领（领完自然变空，天然幂等） |
 | 华为 CodeArts | 领每日登录奖励（积分） | `USER_LOGIN` 活动的 `claimable == true` 才领 |
 | Raccoon | **没有**每日签到 | 如实说明「只有一次性登录奖励」 |
 
@@ -874,11 +1105,14 @@ Qoder / Qoder 中国版
        replayed=true 表示今天已经领过（同样不是失败）
 
 ZCode
-  GET  {endpoint}/api/v1/zcode-plan/billing/preview?app_version=…&platform=android-arm64
-    → data:{server_time, plans:[{plan_id, name, entitlements:[…]}]}
+  GET  {endpoint}/api/v1/zcode-plan/billing/preview?app_version=…&platform=…
+    → data:{server_time, previews:[{plan_id, name, description, priority}]}
+      ⚠ 字段是 previews[]，**不是 plans[]**。读 plans 会永远得到空列表 ——
+        表现就是「没有可领额度」，一键签到静默什么都不做。
   POST {endpoint}/api/v1/zcode-plan/billing/claim   {plan_id}
-    头 X-ZCode-App-Version / X-Platform / Content-Type
-    → {code:0, data:{plan:{user_plan_id, plan_id, status, starts_at, ends_at}}}
+    头 Authorization / X-ZCode-App-Version / X-Platform / X-Device-Mid / Content-Type
+    → {code:0, data:{server_time, plan:{starts_at, ends_at}}}
+      失败码 1003 = 已领过（不是失败）／1005 = 名额领完（data.plan.ends_at 是下次可领时间）
 
 华为 CodeArts（全部 AK/SK 签名，DPoP 不参与）
   GET  {snap}/snap-manager/v1/statistics/plugin
@@ -903,6 +1137,107 @@ ZCode
    （活动未开始等）按「当前不可领取」处理，不能当成今天已签；
 4. **不做后台定时任务**。手机上定时任务会被系统压制（Doze / 厂商省电），
    设了也不会准时响，反而给人「已经自动签过了」的错觉。「打开 App」是最可靠的触发点。
+
+## 反封号（RiskGuard）：每个渠道都共用一套「像人」的节奏
+
+这些上游都是订阅制：官方客户端一次只发一个请求，失败也不会立刻重试。
+而网关面对的是 Cherry Studio / ChatBox 这类客户端 —— 并发开多会话、失败自动重试、
+甚至把重试写成循环。同一个令牌几秒内被打十几次，上游看到的就是「异常活动」：
+轻则 429，重则风控封号（ZCode 的 `3012 unusual activity` 就是这么来的）。
+**账号被封不是请求格式错了，而是节奏不像人。**
+
+`RiskGuard` 对**所有渠道**（登录型 + API Key 型）做四件事：
+
+1. **节奏**：同一渠道相邻请求至少间隔 `gapMs`，并带 ±30% 随机抖动
+   （完全等距的请求本身也是机器指纹）；触发过风控的渠道先降速（最高 2.5×），
+   连续成功才逐级回落；
+2. **并发**：每账号同时最多 N 条，超出的排队；排太久就明确回 429 让客户端退避；
+3. **冷却**：识别到 429 / 3012 / captcha 后按 1×→3×→9× 指数冷却（带抖动），
+   冷却期间**一个字节都不发上游**，直接回 429 + `Retry-After`；
+4. **每日上限 + 多 Key 轮换**：上限挡客户端的重试循环；代理型渠道单 Key 被限流时
+   先换下一个 Key，全部 Key 都限流才整体冷却。
+
+档位：关闭（只记录不限制）/ 均衡（默认）/ 保守（间隔翻倍、并发 1、上限收紧），
+可在「防护」页全局切换，也可对单个渠道覆盖（宽松 / 保守 / 关闭）。
+
+### 打同一个账号的每条路径都要「汇报」
+
+只有聊天路径回填风控结果是不够的 —— 签到被 3012 拦了、聊天还在全速发，
+等于没保护。现在**所有会打上游的路径**都走同一套闸门与回报：
+
+| 路径 | 闸门 | 结果回报 |
+|---|---|---|
+| 聊天转发（含 SSE 伪成功） | `enter()`（节奏 + 并发 + 上限） | `onUpstream(status, body)` / `onSuccess` |
+| 每日签到 / 领额度 | `background()`（冷却时跳过不发） | `markFailure(结果消息)` / `onSuccess` |
+| 积分查询 | `background()` | `markFailure` / `onSuccess` |
+| 刷新模型（拉目录 / Qoder 逐个实测） | `background()` | `markFailure` / `onSuccess`（拉到实时目录） |
+| token 自动续期（登录型渠道） | 随聊天请求进入 | `markFailure` / `onSuccess` |
+
+回报走的是同一套 `classify`：错误在各模块里已被包装成一句人话
+（如「凭据无效或已过期（HTTP 401）」「HTTP 429：请求过于频繁」），
+`markFailure` 先用 `statusFromMessage` 从消息里还原状态码，再交给同一套识别；
+还原不出的按「200 + 文本关键词」判定（`3012` / `unusual activity` / `captcha` /
+`人机验证` / `请求过于频繁`…）。本地原因（网络不可达、尚未登录）判为「无风险」自然 no-op，
+所以调用方不需要先判断该不该报。
+
+两个刻意的取舍：
+
+- **识别顺序是「先风控词、后状态码」**：上游经常用 403 同时表达「凭据错误」和
+  「风控拦截」，只看状态码会把风控误判成「重新登录」，让用户白折腾还继续撞；
+- **冷却状态落盘**（SharedPreferences）：否则「被 3012 → 重启 App → 立刻再试」
+  等于把冷却清零，反复几次就把短期风控撞成账号封禁。
+
+### 界面：防护页与首页入口
+
+- 首页有「反封号保护」入口卡，一眼看到档位、今日请求 / 冷却 / 风控计数；
+- 「防护」页分四块：全局档位 + 多 Key 轮换、当前状态（全部暂停 / 恢复）、
+  按渠道明细（每行：名称 + 操作在第一行，状态胶囊 + 生效档位胶囊在第二行，
+  再下面是节奏 / 并发 / 今日计数与最近一次风控原因）、最近风控事件（跨重启保留）；
+- 点渠道行弹出单渠道设置：单独调档、每日上限、暂停 / 恢复。
+
+## 转发性能：每一条请求省下来的到底是什么
+
+网关跑在手机上，转发一条请求本该只花「等上游」的时间。但热路径上曾经有一批
+**隐形开销**，它们不会报错，只是让首字延迟变长、让 GC 变频繁 —— 而手机上的
+GC 抖动恰好会被误认为是「网关卡」。
+
+| 位置 | 原来 | 现在 | 为什么要紧 |
+|---|---|---|---|
+| 渠道清单 | 每条请求都把 `channels` 那段 JSON **重新解析一遍**（还含 `modelSpecs` 子表） | 进程级快照，**写后失效** | 这是 `findChannel` / `effectiveModels` 的必经之路，84 个模型的规格表一起重解析 |
+| 模型别名反查 | `allModels()` 每次新建列表 + 逐条 `contains`（O(n²)），再线性比对展示名 | 一次性建 **小写别名索引**，命中 O(1)，清单变化时自动重建 | 裸模型 id 路由与「真实名 → 内部 key」每条请求都走 |
+| 禁用模型过滤 | `disabledModels.contains()` 线性查 | 先建 `HashSet` 再过滤 | `/v1/models` 与状态页反复调用 |
+| 随机 id | 每次 `new SecureRandom()` | 共享一个实例 | 每条 WorkBuddy 请求（会话三元组）+ 每次连接（trace）都调用 |
+| 风控抖动 | `jitter()` 内部 `new Random()` | 共享实例 | 「多条请求同时被风控」时是连续构造 |
+| 共享配置读取 | `policyFor` 里调了 **三次** `config()` | 只读一次 | 每条请求 1~2 次 |
+| 错误响应 / 状态页 | 不带 `Content-Length`，客户端读到连接关闭为止 | 精确长度 | 少等一次 FIN；也让「响应是否完整」可以被判定 |
+| 请求头读取 | 逐字节 `in.read()` 拼一行 | 按块缓冲 | 十几行头 = 数千次方法调用 |
+
+> 顺带修掉一个**看不见的功能缺陷**：以前每次 `channels()` 都返回新对象，
+> 于是网关在请求中间写入的运行时字段（`lastError`、自动补全的 `uid`、
+> CodeArts 轮换后的 `sessionId`）在请求结束后就随对象一起被丢掉 ——
+> App 里永远看不到上游错误。现在返回的是同一批对象，这些字段在进程内可见。
+> 要**持久化**仍然必须显式 `upsertChannel`（语义没有变）。
+
+## 流式转非流式：为什么「成功但没有动作」比报错更可怕
+
+WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `11101`。网关的做法是
+照流式发、在本地把增量拼回一条 `chat.completion`。旧实现只拼了正文，于是一批
+字段被静默丢掉：
+
+| 丢掉的字段 | 客户端看到的现象 | 真实原因 |
+|---|---|---|
+| `tool_calls` | 「模型什么都没说」 | 模型其实要求执行工具；参数分片是**逐段追加**的，覆盖式写入只剩最后一段 `}` |
+| `usage` | 用量/计费恒为 0 | 上游只在末帧给 usage，且必须排在 `[DONE]` 之前 |
+| 多候选 `finish_reason` | 只有第一条候选的收尾状态 | 只看 `choices[0]` |
+| `reasoning`（另一种字段名） | 推理内容丢失 | 部分实现用 `reasoning` 而不是 `reasoning_content` |
+
+还有一个更隐蔽的：非流式请求收到 SSE **错误事件**时，旧代码只在 `stream:true` 分支里
+窥探首块，于是 `stream:false` 的错误被聚合成「正文为空 + `finish_reason:stop`」的
+**200 成功响应**。现在两种分支都会先窥探，错误帧一律转成 `502 upstream_error`。
+
+聚合逻辑集中在 `SseAggregator`（纯逻辑、零 Android 依赖），WorkBuddy 与 Qoder
+两条链路共用同一份实现 —— 这两处以前各写一遍几乎相同的拼装代码，
+「改一处忘一处」在本项目里已经出过好几次问题。
 
 ## 从源码构建
 
@@ -939,7 +1274,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## 验证记录
 
-九组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
+十三组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
 一条命令跑完：
 
 ```powershell
@@ -947,37 +1282,24 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 ```
 
 ```text
-=== 1/9 网关本体 ===
-=== 结果：PASS 30 / FAIL 0 ===
+=== 1  网关本体                          PASS 123 / FAIL 0 ===
+=== 2  登录                              PASS  83 / FAIL 0 ===
+=== 3  签到                              PASS  88 / FAIL 0 ===
+=== 4  模型目录刷新                      PASS  31 / FAIL 0 ===
+=== 5  模型规格                          PASS  97 / FAIL 0 ===
+=== 6  华为 CodeArts                     PASS  91 / FAIL 0 ===
+=== 7  ZCode 协议转换                    PASS  25 / FAIL 0 ===
+=== 7b ZCode 额度 / 领取 / 身份头        PASS  72 / FAIL 0 ===
+=== 8  Qoder                             PASS  52 / FAIL 0 ===
+=== 9  Qoder cosy 协议                   PASS  73 / FAIL 0 ===
+=== 10 反封号引擎                        PASS  86 / FAIL 0 ===
+=== 12 渠道排序                          PASS  30 / FAIL 0 ===
+=== 13 聚合 / 路由 / 鉴权优化（含端到端） PASS  81 / FAIL 0 ===
 
-=== 2/9 登录 ===
-=== 结果：PASS 83 / FAIL 0 ===
-
-=== 3/9 签到 ===
-=== 结果：PASS 88 / FAIL 0 ===
-
-=== 4/9 模型目录刷新 ===
-=== 结果：PASS 31 / FAIL 0 ===
-
-=== 5/9 模型规格 ===
-=== 结果：PASS 97 / FAIL 0 ===
-
-=== 6/9 华为 CodeArts ===
-=== 结果：PASS 91 / FAIL 0 ===
-
-=== 7/9 ZCode 协议转换（OpenAI ⇄ Anthropic）===
-=== 结果：PASS 25 / FAIL 0 ===
-
-=== 8/9 Qoder ===
-=== 结果：PASS 37 / FAIL 0 ===
-
-=== 9/9 二维码编码器 ===
-二维码编码器：32 PASS / 0 FAIL
-
-=== 全部验证通过 ===
+=== 全部验证通过 ===   （合计 932 项断言）
 ```
 
-### 1. `verify/Verify.java` —— 网关本体（30 项）
+### 1. `verify/Verify.java` —— 网关本体（123 项）
 
 鉴权、模型聚合、非流式/流式透传、Key 替换不泄漏、错误分支、状态页，
 外加四条回归：
@@ -992,6 +1314,41 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 `verify/VerifyCatalog.java`（31 项）另外钉住模型目录的降级链：
 scoped 端点失败要能退 `/v3/config`，且 `auto`/`default` 别名与
 出图、补全类模型必须被过滤 —— 这几条错了表现都是「刷新出来少一半或点了没反应」。
+
+### 13. `verify/VerifyOptimize.java` —— 聚合 / 路由 / 鉴权（81 项）
+
+这一组给「本轮优化的每一条改动」配一条可执行断言。之所以必须离线锁住，
+是因为它们的 bug 形态全部是「看起来正常」：
+
+```text
+=== 2. SSE 聚合：tool_calls 增量必须拼接（旧实现直接丢）===
+PASS  识别出有工具调用
+PASS  参数是拼接后的完整 JSON（不是最后一段）   ← 覆盖式写入会只剩 `}`
+PASS  只有工具调用时 content 为 null（不是空串） ← 空串会让客户端不执行工具
+
+=== 3. SSE 聚合：usage 必须带出来 ===
+PASS  usage.prompt_tokens / completion_tokens / total_tokens 被带出
+PASS  上游没给 usage 时不伪造                     ← 伪造 0 会让客户端以为免费
+
+=== 4. SSE 聚合：错误帧要如实报错，不能变成空成功 ===
+PASS  识别出流内错误（含 Qoder 的 {"code":"…"} 形态）
+
+=== 7. 模型别名索引：O(1) 索引与线性语义一致 ===
+PASS  内部 id / 真实名 / 大小写不敏感 / 新增模型后索引自动重建
+
+=== 14. 端到端 HTTP（裸 socket 手写请求）===
+PASS  单模型查询 200 / 不存在的模型 404
+PASS  停用渠道报 channel_disabled（与「不存在」分开）
+PASS  embeddings 回 501 而不是 404
+PASS  超大 Content-Length 回 413（不是直接断连接）
+PASS  Content-Length 与实际字节一致
+PASS  chunked 请求体能被解码（不再 400）
+PASS  /v1 不回显 API Key（会被局域网访问）
+```
+
+为什么要用**裸 socket** 而不是 `HttpURLConnection`：要验证的正是 HTTP 协议层
+的行为 —— 手写 chunked 分块、超大 `Content-Length`、响应头与实际字节是否一致，
+这些用高层客户端根本发不出来。
 
 ### 2. `verify/VerifyCheckin.java` —— 签到（88 项）与 `verify/VerifyLogin.java` —— 登录（83 项）
 
@@ -1270,28 +1627,34 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `app/src/com/wbgateway/LoginPage.java` | **各渠道官方登录页地址**（「打开登录页」入口） |
 | `app/src/com/wbgateway/LoginProviders.java` | WorkBuddy 两区域登录 + 各渠道 Spec + 模型目录/内置表 + **聊天基址表 `chatBaseFor`** |
 | `app/src/com/wbgateway/ZcodeBridge.java` | **OpenAI ⇄ Anthropic 协议转换**（ZCode 上游只讲 Anthropic） |
+| `app/src/com/wbgateway/SseAggregator.java` | **SSE → 非流式聚合**（tool_calls 参数分片拼接 / usage / 多候选；纯逻辑，零 Android 依赖） |
 | `app/src/com/wbgateway/UpstreamError.java` | **SSE「伪成功」识别**（HTTP 200 但 `event: error`，Qoder 实测形态） |
 | `app/src/com/wbgateway/QrCode.java` | **二维码编码器**（字节模式，纯 Java，与参考实现逐位一致；当前未用于登录，保留备用） |
 | `app/src/com/wbgateway/QrRenderer.java` | 二维码 → Bitmap（4 模块静区，整数倍缩放） |
-| `app/src/com/wbgateway/Config.java` | 配置存储（SharedPreferences） |
-| `app/src/com/wbgateway/Channel.java` | 渠道模型（登录型 / 代理型）+ 模型开关状态 + CodeArts 临时凭据 |
+| `app/src/com/wbgateway/Config.java` | 配置存储（SharedPreferences）+ **渠道解析缓存**（写后失效） |
+| `app/src/com/wbgateway/ChannelCache.java` | **渠道清单进程级缓存**：把「每请求解析一遍 JSON」变成「变化时才解析」 |
+| `app/src/com/wbgateway/Channel.java` | 渠道模型（登录型 / 代理型）+ 模型开关状态 + CodeArts 临时凭据 + 排序名次 `order` |
+| `app/src/com/wbgateway/ChannelOrder.java` | **渠道排序**（默认固定顺序 / 用户拖拽名次；纯逻辑，可离线验证） |
 | `app/src/com/wbgateway/ModelSpec.java` | **上游下发的模型规格**（名/上下文/输出/图片/推理档位/**积分倍率**） |
 | `app/src/com/wbgateway/ModelCatalog.java` | **刷新模型的统一入口**（有目录接口就拉，没有就用内置表） |
 | `app/src/com/wbgateway/Checkin.java` | **每日签到 / 额度领取**（WorkBuddy / Qoder / ZCode / CodeArts） |
 | `app/src/com/wbgateway/AutoCheckin.java` | **自动签到**（打开 App 触发，每天每渠道一次，失败不记账） |
 | `app/src/com/wbgateway/Credits.java` | **积分查询**（WorkBuddy / Qoder / Raccoon / ZCode / CodeArts） |
 | `app/src/com/wbgateway/ModelMeta.java` | **模型元数据表（54 条）**：id → 友好名/上下文/输出/推理档位/图片 |
-| `app/src/com/wbgateway/Ui.java` | 视觉样式（卡片、圆角、配色） |
+| `app/src/com/wbgateway/Ui.java` | **视觉设计系统**：表面材质（微渐变 + 高光丝 `Surface`）、色彩语义、字号层级、Canvas 矢量图标、可点击涟漪、按宽度自动缩字号（`monoFit`） |
 | `app/src/com/wbgateway/GatewayService.java` | 前台服务（保活） |
 | `app/src/com/wbgateway/MainActivity.java` | UI |
-| `verify/Verify.java` | 网关本体验证（30 项断言，含 SSE 伪成功改写） |
+| `verify/Verify.java` | 网关本体验证（123 项断言，含 SSE 伪成功改写 / 鉴权覆盖 / 会话三元组） |
 | `verify/VerifyLogin.java` | 登录验证（83 项断言） |
 | `verify/VerifyCheckin.java` | 签到 + 自动签到验证（88 项） |
 | `verify/VerifyCatalog.java` | 模型目录刷新验证（31 项） |
 | `verify/VerifySpec.java` | 模型规格解析验证（97 项） |
 | `verify/VerifyCodeArts.java` | 华为 CodeArts 验证（91 项：签名 / DPoP / 凭据识别 / 签到链路） |
 | `verify/VerifyZcode.java` | ZCode 协议转换验证（25 项：请求/响应/流式/错误） |
-| `verify/VerifyQoder.java` | Qoder 验证（37 项：基址 / 可用模型集合 / 规格 / SSE 伪成功） |
+| `verify/VerifyQoder.java` | Qoder 验证（52 项：基址 / 可用模型集合 / 规格 / SSE 伪成功） |
+| `verify/VerifyGuard.java` | 反封号引擎验证（86 项：识别 / 策略 / 闸门 / 失败回填 / 冷却跨重启 / 端到端） |
+| `verify/VerifyChannelOrder.java` | 渠道排序验证（30 项：默认顺序 / 自定义优先 / 新渠道排最后 / 落盘编号） |
+| `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（81 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
 | `verify/VerifyQr.java` + `run-qr-verify.mjs` | 二维码编码器逐模块对账（32 项） |
 | `verify/org/json/*` | **仅验证用**的最小 `org.json` 替身（Android 自带，桌面没有；不进 APK） |
 | `verify/com/wbgateway/ChannelLoginProbe.java` | 验证桥接（暴露内部函数 + 可把端点指到假上游） |

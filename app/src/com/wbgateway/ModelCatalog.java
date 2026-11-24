@@ -69,23 +69,19 @@ public final class ModelCatalog {
      */
     public static RefreshResult refresh(Channel channel) {
         if (channel == null) return RefreshResult.fail("渠道不存在");
+        // 反封号：刷新也是真实请求（WorkBuddy/Raccoon/CodeArts 拉目录，
+        // Qoder 逐个模型实测）。账号在冷却时点「刷新」等于继续撞 —— 跳过。
+        RiskGuard guard = RiskGuard.sharedOrNull();
+        if (guard != null) {
+            RiskGuard.Decision d = guard.background(channel);
+            if (!d.allowed) return RefreshResult.fail(d.message);
+        }
         try {
-            // CodeArts：有真实清单端点（签名 GET），拉不到就退内置表。
-            // 它的临时凭据约 2 小时，过期时拉不到属于常态，
-            // 所以这里**不报错**而是退回内置表 —— 这与「不能假装成功」不冲突：
-            // 提示里会写明来源是内置表。
-            if (LoginProviders.CODEARTS.equals(channel.loginType)) {
-                return refreshCodeArts(channel);
-            }
-            if (LoginProviders.hasLiveModelCatalog(channel.loginType)) {
-                return refreshLive(channel);
-            }
-            // Raccoon 也有真实目录（`/api/web/llm/v2/model_catalog`，带积分倍率）；
-            // 拉不到才退回内置表 —— 它的目录可能因为账号权限为空。
-            if (LoginProviders.RACCOON.equals(channel.loginType)) {
-                return refreshRaccoon(channel);
-            }
-            return refreshBuiltin(channel);
+            RefreshResult r = doRefresh(channel);
+            // 拉到实时目录 → 让连续风控计数衰减；内置表路径没发（或只发了
+            // 已被闸门放行的探测）请求，不动计数。
+            if (guard != null && r.ok && "live".equals(r.source)) guard.onSuccess(channel);
+            return r;
         } catch (Exception e) {
             // 有目录接口但拉失败：给出比「刷新失败」更有用的说明，
             // 并让用户知道可以先用内置表顶上。
@@ -94,6 +90,9 @@ public final class ModelCatalog {
             // `/v3/config` 是好的 —— fetchModelsDetailed 已经在内部兜到那条路，
             // 所以走到这里说明两条都失败了（通常是 token 过期），要如实说。
             String msg = String.valueOf(e.getMessage());
+            // 反封号：刷新撞到的 429/3012/人机验证也要让整个渠道冷却，
+            // 否则聊天那边毫不知情，继续往同一个风控状态里发。
+            if (guard != null) guard.markFailure(channel, msg);
             if (msg.contains("401") || msg.contains("403")) {
                 return RefreshResult.fail("凭据已失效或过期，请重新登录该渠道");
             }
@@ -103,6 +102,74 @@ public final class ModelCatalog {
             }
             return RefreshResult.fail("刷新失败：" + msg);
         }
+    }
+
+    /** 原来的分发逻辑（拆出来是为了在 refresh 里统一做反封号闸门与回报）。 */
+    private static RefreshResult doRefresh(Channel channel) throws Exception {
+        // CodeArts：有真实清单端点（签名 GET），拉不到就退内置表。
+        // 它的临时凭据约 2 小时，过期时拉不到属于常态，
+        // 所以这里**不报错**而是退回内置表 —— 这与「不能假装成功」不冲突：
+        // 提示里会写明来源是内置表。
+        if (LoginProviders.CODEARTS.equals(channel.loginType)) {
+            return refreshCodeArts(channel);
+        }
+        if (LoginProviders.hasLiveModelCatalog(channel.loginType)) {
+            return refreshLive(channel);
+        }
+        // Raccoon 也有真实目录（`/api/web/llm/v2/model_catalog`，带积分倍率）；
+        // 拉不到才退回内置表 —— 它的目录可能因为账号权限为空。
+        if (LoginProviders.RACCOON.equals(channel.loginType)) {
+            return refreshRaccoon(channel);
+        }
+        return refreshBuiltin(channel);
+    }
+
+    /**
+     * 用一次**真实聊天**的结果校正模型可用性（Qoder 家族专用）。
+     *
+     * <h3>为什么需要它</h3>
+     *
+     * Qoder 没有模型目录端点，规格与可用性来自「内置表 + 逐个探测」，而探测只发生在
+     * 「刷新模型」—— 两次刷新之间上游的繁忙 / 下线状态变了，界面并不知道，
+     * 表现为「模型状态不实时」。而网关转发的每条真实请求本身就是一次探测：
+     * 成功 = 可用；错误体里的 invalid_model_error / RESOURCE_LIMIT /
+     * provider_error 就是答案。把结果回写规格，界面显示的可用性就与真实流量同步。
+     *
+     * <p>规则：
+     * <ul>
+     *   <li>只对 Qoder 家族生效 —— WorkBuddy 等渠道的规格来自上游目录，不被单次结果改写；</li>
+     *   <li>成功 → 清「繁忙」标记（促销 / 分档类的 creditNote 不动）；</li>
+     *   <li>失败 → 按探测同一套 classify 归类：繁忙标「繁忙」，其它把原因追加进备注
+     *       （与 {@link #refreshBuiltin} 的写法一致）；</li>
+     *   <li>没有规格的模型不造规格（代理自加的 id 保持「上游自定义模型」）。</li>
+     * </ul>
+     *
+     * @return 是否发生了变更（调用方据此决定要不要落盘）
+     */
+    public static boolean noteTrafficResult(Channel channel, String model, String body, boolean success) {
+        if (channel == null || model == null || model.isEmpty()) return false;
+        if (!LoginProviders.isQoderFamily(channel.loginType)) return false;
+        ModelSpec spec = channel.modelSpecs.get(model);
+        if (spec == null) return false;
+        if (success) {
+            if (!spec.queued || !spec.queuedNote.isEmpty()) {
+                spec.queued = false;
+                spec.queuedNote = "";
+                return true;
+            }
+            return false;
+        }
+        QoderProbeResult r = QoderProbe.classify(model, body);
+        if (r.usable() || r.status == QoderProbe.UNKNOWN) return false;
+        if (r.queued()) {
+            if (spec.queued && !spec.queuedNote.isEmpty()) return false;
+            spec.queued = true;
+            spec.queuedNote = "正在排队";
+            return true;
+        }
+        if (spec.creditNote.contains(r.reason)) return false;
+        spec.creditNote = spec.creditNote.isEmpty() ? r.reason : spec.creditNote + "；" + r.reason;
+        return true;
     }
 
     /**

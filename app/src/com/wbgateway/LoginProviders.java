@@ -39,7 +39,13 @@ import java.util.Map;
  */
 public class LoginProviders {
 
-    /** 单次请求默认超时。 */
+    /**
+     * 单次请求默认超时。
+     *
+     * <p>登录类接口（申请 state、换 token）比读接口更容易被上游拖慢，
+     * 所以统一取 25 秒；这里做成常量而不是到处写 `25_000`，
+     * 免得「改一处忘几处」——验证用例里也有对超时值的断言。
+     */
     private static final int TIMEOUT_MS = 25_000;
 
     /** 一个登录渠道的静态描述。 */
@@ -199,6 +205,27 @@ public class LoginProviders {
         s.promptFingerprintGuard = true;  // 11128：system 开头不能像第三方 CLI
     }
 
+    /**
+     * 把渠道域名补成完整基址（缺协议时补 `https://`，多补一次也不出错）。
+     *
+     * <p>为什么需要它：`channel.domain` 可能是登录时写入的裸域名，也可能是
+     * 用户粘贴 JSON 里**自带协议**的值。早期各处各自写 `"https://" + host`，
+     * 遇到后者就拼出 `https://https://…`，而上游报的是「no protocol」——
+     * 错误信息指向完全不对的地方。统一走这里，两个来源都安全。
+     */
+    static String hostBase(Channel channel, String fallback) {
+        String host = channel != null && channel.domain != null && !channel.domain.isEmpty()
+                ? channel.domain : fallback;
+        if (host == null) host = "";
+        host = host.trim();
+        if (host.startsWith("http://") || host.startsWith("https://")) {
+            while (host.endsWith("/")) host = host.substring(0, host.length() - 1);
+            return host;
+        }
+        while (host.endsWith("/")) host = host.substring(0, host.length() - 1);
+        return "https://" + host;
+    }
+
     /** 取某个渠道的能力开关（渠道不存在时返回一个全 false 的默认值）。 */
     public static Spec specOf(String loginType) {
         return SPECS.get(loginType);
@@ -230,7 +257,7 @@ public class LoginProviders {
         if (spec == null || !spec.supportsDeviceFlow) throw new IOException("该渠道不支持扫码登录");
 
         String url = spec.endpoint + "/v2/plugin/auth/state?platform=" + spec.platform;
-        JSONObject body = requestJson("POST", url, spec, null, "{}", 25_000);
+        JSONObject body = requestJson("POST", url, spec, null, "{}", TIMEOUT_MS);
         JSONObject data = body.optJSONObject("data");
         if (data == null) throw new IOException("auth/state 响应缺少 data：" + body);
         DeviceState ds = new DeviceState();
@@ -426,6 +453,28 @@ public class LoginProviders {
     }
 
     /**
+     * WorkBuddy 两个区域（国际版 / 国内版）：共用同一套 chat 网关约定。
+     *
+     * <p>原来这个判断是 Gateway 里的私有方法，风控引擎也要按渠道给不同节奏，
+     * 于是提到这里 —— 两边共用一份定义，避免以后加渠道时漏改一处。
+     */
+    public static boolean isWorkbuddy(String loginType) {
+        return WB_INTL.equals(loginType) || WB_CN.equals(loginType);
+    }
+
+    /**
+     * Qoder 的官方 User-Agent。
+     *
+     * <p>为什么要单独给：Qoder 的 chat 请求不经过 {@link #requestJson}，
+     * 是 Gateway 里手搓的；漏设 UA 时 `HttpURLConnection` 会发
+     * `Java/1.8.0_…` —— 这条 UA 本身就是最明显的「非官方客户端」指纹。
+     */
+    public static String qoderUserAgent() {
+        Spec s = SPECS.get(QODER);
+        return s == null ? "qoder/1.0.0" : s.userAgent;
+    }
+
+    /**
      * 从 Qoder 凭据里尽力推断 uid。
      *
      * <p>`dt-` 形态的 token 本身不含 uid（它不是 JWT，只有 27 字符），
@@ -506,6 +555,22 @@ public class LoginProviders {
         return "";
     }
 
+    /**
+     * Qoder 的 openapi 基址（积分 / 活动接口用，与推理端点不同主机）。
+     *
+     * <p>优先取 `Spec.openApiBase`（登录渠道的权威来源）；取不到时按区域兜底。
+     * 早期 Checkin / Credits 里有三处各写了一遍同样的三元表达式，
+     * 这里收成一处 —— 加区域或换域名时不会漏。
+     */
+    public static String qoderOpenApiBase(String loginType) {
+        Spec spec = specOf(loginType);
+        if (spec != null && spec.openApiBase != null && !spec.openApiBase.isEmpty()) {
+            return spec.openApiBase;
+        }
+        if (QODER_CN.equals(loginType)) return "https://openapi.qoder.com.cn";
+        return "https://openapi.qoder.sh";
+    }
+
     /** Qoder 加密推理路径（不含主机）。 */
     public static final String QODER_ALGO_PATH =
         "/algo/api/v2/service/pro/sse/agent_chat_generation"
@@ -580,8 +645,7 @@ public class LoginProviders {
         if (channel.accessToken.isEmpty()) throw new IOException("缺少 access_token");
 
         // 用渠道自己的域名（登录时写入），回退到 spec.endpoint
-        String host = channel.domain != null && !channel.domain.isEmpty() ? channel.domain : spec.endpoint;
-        String base = host.startsWith("http") ? host : "https://" + host;
+        String base = hostBase(channel, spec.endpoint);
 
         // ① 先试 scoped 端点（带权限范围，最准）
         String url = base + "/console/enterprises/personal/models";
@@ -874,17 +938,33 @@ public class LoginProviders {
         // 同 PollLoginTask 的规则：有实时目录的渠道不用内置表凑数
         if (c.cachedModels.isEmpty() && c.manualModels.isEmpty()
                 && !hasLiveModelCatalog(c.loginType)) {
-            c.manualModels = defaultModelsFor(c.loginType);
-            // 带规格 / 倍率的内置表一并写入（否则手工导入的渠道看不到倍率）
-            if (QODER.equals(c.loginType) || QODER_CN.equals(c.loginType)) {
-                c.modelSpecs.putAll(qoderBuiltinSpecs(c.loginType));
-            } else if (RACCOON.equals(c.loginType)) {
-                c.modelSpecs.putAll(raccoonBuiltinSpecs());
-            } else if (CODEARTS.equals(c.loginType)) {
-                c.modelSpecs.putAll(codeartsBuiltinSpecs());
-            }
+            applyBuiltinModels(c);
         }
         return c;
+    }
+
+    /**
+     * 给「没有实时目录」的渠道装上内置模型清单 + 规格。
+     *
+     * <p>这三行逻辑（写 manualModels、再按平台补规格表）原来在
+     * {@link ChannelLogin}、{@link com.wbgateway.MainActivity} 和本类里各抄了一份，
+     * 其中两份把 `qoderBuiltinSpecs()` 写成了**无参**版本（= 国际版），
+     * 于是 Qoder 中国版的渠道会被塞进国际版规格（`ultimate`、`cmodel` 等）——
+     * 与「中国版只有 12 个模型」的区域过滤完全相反。收成一处就没有这个可能。
+     *
+     * <p>调用前提：`cachedModels` 与 `manualModels` 都为空，且该渠道无实时目录。
+     */
+    public static void applyBuiltinModels(Channel c) {
+        if (c == null) return;
+        c.manualModels = defaultModelsFor(c.loginType);
+        // 带规格 / 倍率的内置表一并写入（否则界面只剩模型 id，看不出「哪个贵」）
+        if (QODER.equals(c.loginType) || QODER_CN.equals(c.loginType)) {
+            c.modelSpecs.putAll(qoderBuiltinSpecs(c.loginType));
+        } else if (RACCOON.equals(c.loginType)) {
+            c.modelSpecs.putAll(raccoonBuiltinSpecs());
+        } else if (CODEARTS.equals(c.loginType)) {
+            c.modelSpecs.putAll(codeartsBuiltinSpecs());
+        }
     }
 
     /**
@@ -999,9 +1079,29 @@ public class LoginProviders {
     public static java.util.List<String> defaultModelsFor(String loginType) {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (ZCODE.equals(loginType)) {
-            // ZCode 的模型来自 GLM 系列（BigModel 门户），实测账号通常只有这两个可用
-            out.add("GLM-5.3");
-            out.add("GLM-5.3-Flash");
+            // ZCode 能用哪些模型 = **免费额度实际覆盖哪些**。
+            //
+            // 唯一可信来源是免鉴权的 `GET /api/v1/client/configs`
+            // → `configs.startPlanPreview.entitlements[].showName`。
+            // 2026-11-14 实测只有两项：
+            //     GLM-5.3       每日 300 万 token
+            //     GLM-5.3-Flash 每日 500 万 token
+            //
+            // ⚠ 这里之前被我写错过两次，都是同一个错误：**把「provider 支持列表」
+            //   当成「免费额度覆盖范围」**。`zcode-builtin-production-43.json` 里
+            //   `account:zai-start-plan.builtinModelIds` 是 `GLM-5.3-Flash /
+            //   GLM-5.2 / GLM-5-Turbo` —— 那是「这个 provider 可能提供哪些模型」，
+            //   而**不等于**当前账号的免费额度能用在它们上面。照抄它会把
+            //   `GLM-5.2` / `GLM-5-Turbo` 摆进清单，用户选了却用不了。
+            //
+            // 所以现在**优先按线上配置动态取**；拿不到才退回内置兜底，
+            // 而兜底也只用 startPlanPreview 那两项。
+            // 上游模型名**大小写敏感**，必须原样照抄。
+            out.addAll(ZcodeIdentity.startPlanModels());
+            if (out.isEmpty()) {
+                out.add("GLM-5.3");
+                out.add("GLM-5.3-Flash");
+            }
         } else if (RACCOON.equals(loginType)) {
             out.addAll(raccoonBuiltinSpecs().keySet());
         } else if (QODER.equals(loginType) || QODER_CN.equals(loginType)) {
@@ -1301,68 +1401,19 @@ public class LoginProviders {
      * 发一个 JSON 请求，返回解析后的响应体。
      *
      * 全部用平台无关的 HttpURLConnection（Android 与桌面 JVM 都能跑）。
+     *
+     * <p>本方法与 {@link #requestJsonWithHeaders} 原来各写了一遍同样的 56 行，
+     * 唯一差别是后者多挂几个额外头 —— 已合并，前者直接转发（传 null）。
      */
     static JSONObject requestJson(String method, String url, Spec spec, Channel credential,
                                   String body, int timeoutMs) throws IOException {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setRequestMethod(method);
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", spec.userAgent);
-            // 这两个头是 WorkBuddy 网关识别「插件请求」的关键
-            conn.setRequestProperty("X-Domain", credential != null && !credential.domain.isEmpty()
-                    ? credential.domain : spec.apiDomain);
-            conn.setRequestProperty("X-Product-Code", spec.productCode);
-            conn.setRequestProperty("X-Product", spec.productCode);
-
-            if (credential == null || credential.accessToken.isEmpty()) {
-                // 未登录阶段：明确告诉网关「不要校验授权/用户/企业/部门」
-                conn.setRequestProperty("X-No-Authorization", "true");
-                conn.setRequestProperty("X-No-User-Id", "true");
-                conn.setRequestProperty("X-No-Enterprise-Id", "true");
-                conn.setRequestProperty("X-No-Department-Info", "true");
-            } else {
-                conn.setRequestProperty("Authorization", "Bearer " + credential.accessToken);
-                if (!credential.enterpriseId.isEmpty()) {
-                    conn.setRequestProperty("X-Enterprise-Id", credential.enterpriseId);
-                    conn.setRequestProperty("X-Tenant-Id", credential.enterpriseId);
-                }
-            }
-
-            if (body != null) {
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json");
-                OutputStream os = conn.getOutputStream();
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-                os.flush();
-                os.close();
-            }
-
-            int status = conn.getResponseCode();
-            InputStream is = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
-            String text = is == null ? "" : new String(readAll(is), StandardCharsets.UTF_8);
-            if (text.trim().isEmpty()) {
-                if (status == 401) throw new IOException("HTTP 401（凭据无效或已过期）");
-                throw new IOException("HTTP " + status + "（响应为空）");
-            }
-            try {
-                return new JSONObject(text);
-            } catch (Exception e) {
-                throw new IOException("响应不是 JSON（HTTP " + status + "）："
-                        + text.substring(0, Math.min(200, text.length())));
-            }
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
+        return requestJsonWithHeaders(method, url, spec, credential, body, timeoutMs, null);
     }
 
     /**
      * 带额外请求头的 JSON 请求（积分接口要 `Cosy-ClientType` 这类头）。
      *
-     * @param extraHeaders 二维数组 {{name, value}, …}
+     * @param extraHeaders 二维数组 {{name, value}, …}，可为 null
      */
     static JSONObject requestJsonWithHeaders(String method, String url, Spec spec, Channel credential,
                                             String body, int timeoutMs, String[][] extraHeaders) throws IOException {

@@ -128,19 +128,7 @@ public class GatewayService extends Service {
      * @return 能连上返回 true
      */
     private boolean isPortHealthy() {
-        java.net.Socket s = new java.net.Socket();
-        try {
-            int port = new Config(this).port();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 800);
-            return true;
-        } catch (Exception e) {
-            return false;
-        } finally {
-            try {
-                s.close();
-            } catch (Exception ignored) {
-            }
-        }
+        return healthy(new Config(this).port());
     }
 
     /**
@@ -150,7 +138,8 @@ public class GatewayService extends Service {
      * 才会走启动分支；服务已在运行但 accept 线程已死时，再发 Intent 也
      * 只会执行一遍「已运行就跳过」。所以这里直接停掉再起。
      *
-     * @return 重启后是否健康
+     * @return 重启后网关是否真的在运行（看 `isRunning()` 而不是「start() 没抛异常」——
+     *         端口被占时 start() 也可能不抛）
      */
     public static boolean forceRestart() {
         Gateway g = gateway;
@@ -161,10 +150,10 @@ public class GatewayService extends Service {
         }
         try {
             g.start();
-            return true;
         } catch (Exception e) {
             return false;
         }
+        return g.isRunning();
     }
 
     /** 端口是否真的能连上（供 UI 判断要不要重启）。 */

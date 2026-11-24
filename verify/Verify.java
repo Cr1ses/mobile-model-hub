@@ -250,6 +250,27 @@ public class Verify {
         check("模型带渠道前缀", modelsBody.contains("ds:upstream-model-a"), modelsBody);
         check("模型清单完整", modelsBody.contains("upstream-model-b"), "");
 
+        // ⚠ 回归：`/chat/completions`（不带 /v1）曾经完全绕过鉴权 ——
+        // 路由接受它，而鉴权条件是 `path.startsWith("/v1/")`。
+        // 开「允许局域网访问」后，同网段任何设备不带 Key 就能烧账号额度。
+        HttpURLConnection bareNoAuth = post("http://127.0.0.1:18787/chat/completions",
+                "{\"model\":\"ds:upstream-model-a\",\"messages\":[]}", null);
+        check("无前缀 /chat/completions 也必须鉴权（返回 401）",
+                bareNoAuth.getResponseCode() == 401, "HTTP " + bareNoAuth.getResponseCode());
+
+        HttpURLConnection bareWithAuth = post("http://127.0.0.1:18787/chat/completions",
+                "{\"model\":\"ds:upstream-model-a\",\"messages\":[]}", "test-key-123");
+        check("无前缀路由带 Key 仍可用",
+                bareWithAuth.getResponseCode() == 200, "HTTP " + bareWithAuth.getResponseCode());
+
+        HttpURLConnection unknownNoAuth = get("http://127.0.0.1:18787/v1/whatever", null);
+        check("未知 /v1 路由也要鉴权（不泄漏路由表）",
+                unknownNoAuth.getResponseCode() == 401, "HTTP " + unknownNoAuth.getResponseCode());
+
+        HttpURLConnection healthNoAuth = get("http://127.0.0.1:18787/health", null);
+        check("/health 不需要 Key（状态页，不碰账号）",
+                healthNoAuth.getResponseCode() == 200, "HTTP " + healthNoAuth.getResponseCode());
+
         System.out.println();
         System.out.println("=== 2. 非流式转发 ===");
         String payload = "{\"model\":\"ds:upstream-model-a\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";

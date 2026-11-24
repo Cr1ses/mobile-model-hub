@@ -109,31 +109,6 @@ public final class AutoCheckin {
     }
 
     /**
-     * 跑一轮自动签到（**阻塞**，必须在后台线程调用）。
-     *
-     * <p>什么时候记「今天做过了」：
-     * <ul>
-     *   <li>`claimed`（真领到）/ `already-claimed`（本来已签）→ **记**；</li>
-     *   <li>`inactive`（无活动 / 无订阅 / 无资格）→ **也记**。
-     *       这是账号属性，不会因为多试几次就变成能领；不记的话每次打开 App
-     *       都要重新打一轮上游请求、还会反复弹「无可领额度」；</li>
-     *   <li>`failed`（网络 / 凭据）→ **不记**，留着下次重试 ——
-     *       否则一次网络抖动就让当天再也不自动签到。</li>
-     * </ul>
-     */
-    public static java.util.Map<String, Checkin.Claim> runPending(Context context,
-                                                                 java.util.List<Channel> channels) {
-        java.util.Map<String, Checkin.Claim> out = new java.util.LinkedHashMap<>();
-        for (Channel c : pending(context, channels)) {
-            Checkin.Claim r = Checkin.run(c);
-            out.put(c.id, r);
-            boolean settled = r.isSuccess() || "inactive".equals(r.kind);
-            if (settled) markDone(context, c.id);
-        }
-        return out;
-    }
-
-    /**
      * 一句话摘要（没有事情发生时返回空串，界面就不打扰用户）。
      *
      * <p>⚠ `inactive`（无活动 / 无订阅 / 无资格）**不是失败**：

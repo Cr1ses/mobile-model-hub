@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  颜色资源：与 Ui.java 里的常量一一对应。
+
+  为什么两处都要写：Java 里的是代码绘制用的（界面不走 XML 布局），
+  而对话框、输入框等系统控件的样式只能从主题里取 —— 所以同一套色值
+  必须在这里再声明一份，主题才能把系统控件染成同一个风格。
+-->
+<resources>
+    <color name="bg">#FF0A0E13</color>
+    <color name="card">#FF131920</color>
+    <color name="card_alt">#FF1A222B</color>
+    <color name="border">#FF262F3A</color>
+    <color name="text">#FFE8EEF5</color>
+    <color name="muted">#FF8C9AA8</color>
+    <color name="accent">#FF5B9DFF</color>
+    <color name="accent_cyan">#FF2DD4BF</color>
+    <color name="dim">#FF5F6C7A</color>
+</resources>

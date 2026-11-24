@@ -77,16 +77,36 @@ Write-Host "=== 7/10 ZCode 协议转换（OpenAI ⇄ Anthropic）===" -Foregroun
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
 Write-Host ""
+Write-Host "=== 7b/10 ZCode 额度 / 领取 / 身份头 ===" -ForegroundColor Cyan
+& java -cp $OUT VerifyZcodePlan
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
 Write-Host "=== 8/10 Qoder ===" -ForegroundColor Cyan
 & java -cp $OUT VerifyQoder
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
 Write-Host ""
-Write-Host "=== 9/10 Qoder cosy 协议（自定义 base64 / 签名）===" -ForegroundColor Cyan
+Write-Host "=== 9/11 Qoder cosy 协议（自定义 base64 / 签名）===" -ForegroundColor Cyan
 & java -cp $OUT VerifyCosy
 if ($LASTEXITCODE -ne 0) { $failed++ }
 
-Write-Host "=== 10/10 二维码编码器 ===" -ForegroundColor Cyan
+Write-Host ""
+Write-Host "=== 10/11 反封号引擎（节奏 / 冷却 / 端到端闸门）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyGuard
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
+Write-Host "=== 12. 渠道排序（默认顺序 / 拖拽名次）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyChannelOrder
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
+Write-Host "=== 13/14 聚合 / 路由 / 鉴权优化（SSE tool_calls · usage · 别名索引 · 常量时间比较）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyOptimize
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host "=== 11/11 二维码编码器 ===" -ForegroundColor Cyan
 $env:WB_CLASSES = $OUT
 if (-not $env:WB_QRCODE_MODULE) {
     # 参考实现可能装在别处；找不到就明确跳过，不假装通过

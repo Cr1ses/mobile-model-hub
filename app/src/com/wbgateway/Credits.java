@@ -53,13 +53,27 @@ public final class Credits {
         public final String unit;
         public final boolean monthly;
         public final long expiresAt;
+        /**
+         * 这一笔的**总额**（授予量）；0 表示上游没给。
+         *
+         * <p>为什么要它：只显示「剩余 4.99 亿」时，用户不知道自己被给了多少、
+         * 用掉了多少。ZCode 的桶带 `total_units`，把总额一并带出来才能显示
+         * 「剩余 / 总额」。
+         */
+        public final double total;
 
         Package(String name, double remaining, String unit, boolean monthly, long expiresAt) {
+            this(name, remaining, unit, monthly, expiresAt, 0);
+        }
+
+        Package(String name, double remaining, String unit, boolean monthly, long expiresAt,
+                double total) {
             this.name = name;
             this.remaining = remaining;
             this.unit = unit;
             this.monthly = monthly;
             this.expiresAt = expiresAt;
+            this.total = Math.max(0, total);
         }
     }
 
@@ -93,9 +107,19 @@ public final class Credits {
         }
 
         /** 给离线验证构造结果用（生产代码不调用）。 */
-        static Result demo(boolean ok, double total, String unit, List<Package> packages,
-                           long nearestExpiry, String message) {
+        public static Result demo(boolean ok, double total, String unit, List<Package> packages,
+                                  long nearestExpiry, String message) {
             return new Result(ok, total, unit, packages, nearestExpiry, message);
+        }
+
+        /**
+         * 给离线验证构造一个 {@link Package}（生产代码不调用）。
+         *
+         * <p>验证类在默认包里，够不到包私有的构造器，所以留这个公开入口。
+         */
+        public static Package testPackage(String name, double remaining, String unit,
+                                          long expiresAt, double total) {
+            return new Package(name, remaining, unit, false, expiresAt, total);
         }
 
         /**
@@ -283,28 +307,42 @@ public final class Credits {
         if (!channel.hasCredential()) {
             return Result.fail("尚未登录");
         }
+        // 反封号：额度查询同样计入上游风控；冷却期间直接跳过，不发请求
+        RiskGuard guard = RiskGuard.sharedOrNull();
+        if (guard != null) {
+            RiskGuard.Decision d = guard.background(channel);
+            if (!d.allowed) return Result.fail(d.message);
+        }
+        Result result;
         try {
             if (LoginProviders.WB_INTL.equals(channel.loginType)
                     || LoginProviders.WB_CN.equals(channel.loginType)) {
-                return queryWorkbuddy(channel);
-            }
-            if (LoginProviders.QODER.equals(channel.loginType)
+                result = queryWorkbuddy(channel);
+            } else if (LoginProviders.QODER.equals(channel.loginType)
                     || LoginProviders.QODER_CN.equals(channel.loginType)) {
-                return queryQoder(channel);
+                result = queryQoder(channel);
+            } else if (LoginProviders.RACCOON.equals(channel.loginType)) {
+                result = queryRaccoon(channel);
+            } else if (LoginProviders.ZCODE.equals(channel.loginType)) {
+                result = queryZcode(channel);
+            } else if (LoginProviders.CODEARTS.equals(channel.loginType)) {
+                result = queryCodeArts(channel);
+            } else {
+                result = Result.fail(unsupportedReason(channel.loginType));
             }
-            if (LoginProviders.RACCOON.equals(channel.loginType)) {
-                return queryRaccoon(channel);
-            }
-            if (LoginProviders.ZCODE.equals(channel.loginType)) {
-                return queryZcode(channel);
-            }
-            if (LoginProviders.CODEARTS.equals(channel.loginType)) {
-                return queryCodeArts(channel);
-            }
-            return Result.fail(unsupportedReason(channel.loginType));
         } catch (Exception e) {
-            return Result.fail("查询失败：" + String.valueOf(e.getMessage()));
+            result = Result.fail("查询失败：" + String.valueOf(e.getMessage()));
         }
+        // 反封号：签到撞到的风控，聊天路径也要知道，这里同理 ——
+        // 查额度撞了 3012 / 人机验证要让整个渠道冷却，成功则衰减计数。
+        if (guard != null) {
+            if (result.ok) {
+                guard.onSuccess(channel);
+            } else {
+                guard.markFailure(channel, result.message);
+            }
+        }
+        return result;
     }
 
     // -----------------------------------------------------------------------
@@ -315,8 +353,10 @@ public final class Credits {
         LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
         if (spec == null) return Result.fail("未知登录类型");
 
-        String host = channel.domain != null && !channel.domain.isEmpty() ? channel.domain : spec.apiDomain;
-        String url = "https://" + host + "/v2/billing/meter/get-user-resource";
+        // ⚠ `domain` 可能来自用户粘贴的 JSON，可能自带 `https://` 前缀；
+        // 直接拼 "https://" 会得到 `https://https://…`，报出来的却是
+        // 「no protocol」，完全看不出是哪里错。这里统一走 hostBase。
+        String url = LoginProviders.hostBase(channel, spec.apiDomain) + "/v2/billing/meter/get-user-resource";
 
         long now = System.currentTimeMillis();
         JSONObject body = new JSONObject();
@@ -358,22 +398,33 @@ public final class Credits {
             JSONObject account = accounts.optJSONObject(i);
             if (account == null) continue;
             boolean monthly = num(account, "CapacityType") == 4;
+            // ⚠ 优先读 `CycleCapacityRemainPrecise`：
+            // 原来的判断条件里认了它，但取值只从整数的 `CycleCapacityRemain` 读 ——
+            // 上游只下发 precise（这正是该字段存在的理由）时取得 0，
+            // 一次性包会被下面「<=0 不计入」整条丢弃，表现为「明明有积分却显示 0」。
             double remain;
-            if (account.has("CycleCapacityRemain") || account.has("CycleCapacityRemainPrecise")) {
+            if (account.has("CycleCapacityRemainPrecise")) {
+                remain = num(account, "CycleCapacityRemainPrecise");
+                if (remain <= 0 && account.has("CycleCapacityRemain")) {
+                    remain = num(account, "CycleCapacityRemain");
+                }
+            } else if (account.has("CycleCapacityRemain")) {
                 remain = num(account, "CycleCapacityRemain");
             } else {
                 remain = num(account, "CapacityRemain");
             }
             double capped = Math.max(0, remain);
 
-            long expiry = 0;
             String rawExpiry = monthly
                     ? account.optString("CycleEndTime", "")
                     : firstNonEmpty(account.optString("ExpiredTime", ""), account.optString("CycleEndTime", ""));
             long expiryMs = parseWbTime(rawExpiry);
             boolean expired = expiryMs > 0 && expiryMs <= now;
 
-            // 一次性包：已用完或已过期的不计入总额（否则余额虚高）
+            // 一次性包：已用完或已过期的不计入总额（否则余额虚高）。
+            // 月度包不过滤：它的「已过期」通常只是本周期结束、上游随即续发新包，
+            // 过滤掉会让余额显示成 0（比虚高更误导）。这一条与上游语义绑定，
+            // 改动前需要先用真实账号核对 Accounts 里月度包的去留。
             if (!monthly && (capped <= 0 || expired)) continue;
 
             total += capped;
@@ -423,11 +474,10 @@ public final class Credits {
         LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
         if (spec == null) return Result.fail("未知登录类型");
 
-        // Qoder 的积分走 openApiBase（与推理端点不同）
-        String base = LoginProviders.QODER.equals(channel.loginType)
-                ? "https://openapi.qoder.sh"
-                : "https://openapi.qoder.com.cn";
-        String url = base + "/sash/api/v2/me/usage";
+        // Qoder 的积分走 openApiBase（与推理端点不同）。
+        // 基址从 Spec 取而不是在这里三写一遍 ternary ——
+        // 国际版/中国版各写一份，加区域或换域名时必漏一处。
+        String url = LoginProviders.qoderOpenApiBase(channel.loginType) + "/sash/api/v2/me/usage";
 
         JSONObject resp = LoginProviders.requestJsonWithHeaders("GET", url, spec, channel,
                 null, TIMEOUT_MS, new String[][]{{"Cosy-ClientType", "10"}});
@@ -466,9 +516,7 @@ public final class Credits {
         try {
             LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
             if (spec == null) return "";
-            String base = LoginProviders.QODER.equals(channel.loginType)
-                    ? "https://openapi.qoder.sh"
-                    : "https://openapi.qoder.com.cn";
+            String base = LoginProviders.qoderOpenApiBase(channel.loginType);
             JSONObject resp = LoginProviders.requestJsonWithHeaders("GET",
                     base + "/sash/api/v2/me/usage", spec, channel, null, timeoutMs,
                     new String[][]{{"Cosy-ClientType", "10"}});
@@ -496,40 +544,9 @@ public final class Credits {
     // -----------------------------------------------------------------------
 
     // -----------------------------------------------------------------------
-    // ZCode（智谱）：`zcode-plan` 订阅额度
+    // ZCode（智谱）：`zcode-plan` 额度（免费 Start Plan / 赠送桶）
     // -----------------------------------------------------------------------
 
-    /** ZCode 客户端版本（billing 接口会校验）。 */
-    private static final String ZCODE_VER = "3.17.2";
-    /** ZCode 的平台标识。 */
-    private static final String ZCODE_PLATFORM = "android-arm64";
-
-    /**
-     * 查 ZCode 的额度。
-     *
-     * <pre>
-     * GET https://zcode.z.ai/api/v1/zcode-plan/billing/current
-     *   头：Authorization: Bearer &lt;zcode_jwt&gt;
-     *       X-ZCode-App-Version: 3.14.3
-     *       X-Platform: android-arm64
-     *   → {code:0, data:{server_time, plans:[…], balances:[
-     *        {user_plan_id, plan_id, show_name, capabilities:[…], …}]}}
-     * </pre>
-     *
-     * <h3>三种「没有数据」要区分开</h3>
-     *
-     * <ol>
-     *   <li><b>401</b>：凭据过期，得重新登录（提示去重新登录）；</li>
-     *   <li><b>200 但没有 data / balances 为空</b>：凭据有效，但这个账号
-     *       **没有 zcode-plan 订阅**（ZCode 的额度是订阅制的）。
-     *       这是正常状态，不能报「查询失败」——否则用户会以为 App 坏了；</li>
-     *   <li>网络/解析错误：才算真的失败。</li>
-     * </ol>
-     *
-     * <p>实测依据（2026-11-04）：无 token / 假 token 均 401、真 token 200，
-     * 说明端点在且要鉴权；而真 token 返回 `{"code":0}` 无 data，
-     * 是因为那个账号没有订阅。
-     */
     /**
      * 老版本登录的渠道里 `zcodeJwt` 是空的，尝试从 `accessToken` 里认出来。
      *
@@ -556,133 +573,53 @@ public final class Credits {
     }
 
     private static Result queryZcode(Channel channel) throws java.io.IOException {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        if (spec == null) return Result.fail("未知登录类型");
-
-        String url = "https://zcode.z.ai/api/v1/zcode-plan/billing/current";
-        JSONObject resp;
-        // ⚠ ZCode 有两个令牌，别用错：
-        //   accessToken  = bigmodel 业务令牌（调聊天/模型用）→ 调 billing 会 401
-        //   zcodeJwt     = zcode-plan 令牌（调 billing / 额度用）→ 200
+        // ⚠ 端点必须是 `billing/balance`，不是 `billing/current`。
         //
-        // 实测确认（2026-11-04）：
-        //   zcode_jwt   → 200 {"code":0}
-        //   bigmodel    → 401
+        // 实测（2026-11-14）：`current` 只描述**订阅方案**，对一个只有
+        // Start Plan（免费/赠送）的账号返回 `{"code":0}` 而**没有 data** ——
+        // 老代码据此得到「额度 0」，界面永远显示「还剩 0」，
+        // 用户以为额度丢了。免费桶记在 `balance` 的 `data.balances[]` 里。
         //
-        // 之前这里直接用 channel（内部取 accessToken），于是拿 bigmodel 令牌
-        // 去调 zcode-plan 接口，结果稳定 401 —— 用户「重新登录也没用」，
-        // 因为问题不在登录，在取错了字段。
-        String token = channel.zcodeJwt != null && !channel.zcodeJwt.isEmpty()
-                ? channel.zcodeJwt
-                : pickZcodeJwtFromAccess(channel.accessToken);
-        if (token == null || token.isEmpty()) {
-            return Result.fail("ZCode 缺少 zcode-plan 凭据，请重新登录");
-        }
-        // 借一个只带目标令牌的副本，避免改动原渠道
-        Channel auth = new Channel();
-        auth.accessToken = token;
+        // 协议细节与两种「尚未生效」的处理见 ZcodePlan。
+        ZcodePlan.Balance bal = ZcodePlan.fetchBalance(channel);
 
-        try {
-            resp = LoginProviders.requestJsonWithHeaders("GET", url, spec, auth, null, TIMEOUT_MS,
-                    new String[][]{
-                            {"X-ZCode-App-Version", ZCODE_VER},
-                            {"X-Platform", ZCODE_PLATFORM},
-                    });
-        } catch (java.io.IOException e) {
-            String msg = String.valueOf(e.getMessage());
-            if (msg.contains("401")) return Result.fail("ZCode 凭据已过期，请重新登录");
-            return Result.fail("额度查询失败：" + msg);
-        }
-
-        int code = resp.optInt("code", -1);
-        if (code != 0) {
-            String msg = resp.optString("msg", "");
-            return Result.fail(msg.isEmpty() ? "额度查询失败（业务码 " + code + "）" : msg);
-        }
-
-        JSONObject data = resp.optJSONObject("data");
-        if (data == null) {
-            // 200 但完全没有 data：这个账号当前没有 Start Plan 额度。
-            //
-            // ⚠ 不要写「没有订阅」之类的话：用户明确要求**直接显示额度**，
-            // 不要解释性文案。额度为 0 就显示 0，界面上不出现「订阅」字样。
-            return new Result(true, 0, "", new ArrayList<Package>(), 0, "");
-        }
-
-        // 额度可能出现在 balances（按桶记）或 plans[].entitlements 里，
-        // 两种都看一遍，避免「有订阅但显示没有额度」。
-        org.json.JSONArray balances = data.optJSONArray("balances");
-        org.json.JSONArray plans = data.optJSONArray("plans");
-
-        double total = 0;
-        long nearestExpiry = 0;
         List<Package> packages = new ArrayList<>();
+        long nearestExpiry = 0;
+        double total = 0;
 
-        // ① balances[]：最直接（字段名来自 ZCode 客户端 buildZaiStartPlanQuota）
-        if (balances != null) {
-            for (int i = 0; i < balances.length(); i += 1) {
-                JSONObject b = balances.optJSONObject(i);
-                if (b == null) continue;
-                double remain = num(b, "remaining_units");
-                if (remain <= 0) {
-                    // 上游有时只给 total/used，remaining 要自己算
-                    double tot = num(b, "total_units");
-                    double used = num(b, "used_units");
-                    if (tot > 0) remain = Math.max(0, tot - used);
-                }
-                if (remain <= 0) continue;      // 已用完的桶不计入「还剩」
-                total += remain;
-
-                long expiryMs = parseWbTime(b.optString("expires_at", ""));
-                if (expiryMs > 0 && (nearestExpiry == 0 || expiryMs < nearestExpiry)) {
-                    nearestExpiry = expiryMs;
-                }
-                String name = b.optString("show_name", "");
-                if (name.isEmpty()) name = b.optString("meter", "");
-                if (name.isEmpty()) name = b.optString("plan_id", "");
-                if (name.isEmpty()) name = "zcode-plan";
-                String unit = b.optString("unit_type", "");
-                if (unit.isEmpty()) unit = "units";
-                packages.add(new Package(name, remain, unit, false, expiryMs));
+        // ① 已生效的桶：这就是「我现在能用多少」
+        for (ZcodePlan.Bucket b : bal.active) {
+            if (b.remaining <= 0) continue;      // 用完的桶不计入「还剩」
+            total += b.remaining;
+            // 把总额一起带上：界面要显示「剩余 / 总额」，否则用户不知道用掉了多少
+            packages.add(new Package(b.displayName(), b.remaining, b.unitType, false,
+                    b.expiresAt, b.total));
+            if (b.expiresAt > 0 && (nearestExpiry == 0 || b.expiresAt < nearestExpiry)) {
+                nearestExpiry = b.expiresAt;
             }
         }
 
-        // ② balances 为空时，看 plans[].entitlements（有些套餐只在 plans 里给总额度）
-        if (packages.isEmpty() && plans != null) {
-            for (int i = 0; i < plans.length(); i += 1) {
-                JSONObject plan = plans.optJSONObject(i);
-                if (plan == null) continue;
-                long planEnd = parseWbTime(plan.optString("ends_at", ""));
-                org.json.JSONArray ents = plan.optJSONArray("entitlements");
-                if (ents == null) continue;
-                for (int k = 0; k < ents.length(); k += 1) {
-                    JSONObject ent = ents.optJSONObject(k);
-                    if (ent == null) continue;
-                    double remain = num(ent, "remaining_units");
-                    if (remain <= 0) remain = num(ent, "grant_units");
-                    if (remain <= 0) continue;
-                    total += remain;
-                    if (planEnd > 0 && (nearestExpiry == 0 || planEnd < nearestExpiry)) {
-                        nearestExpiry = planEnd;
-                    }
-                    String name = ent.optString("show_name", "");
-                    if (name.isEmpty()) name = plan.optString("name", "");
-                    if (name.isEmpty()) name = "zcode-plan";
-                    String unit = ent.optString("unit_type", "");
-                    if (unit.isEmpty()) unit = "units";
-                    packages.add(new Package(name, remain, unit, false, planEnd));
+        // ② 还没生效的（已领、未到点）：不能加进「还剩」（现在确实用不了），
+        // 但**必须在界面上说出来** —— 否则用户刚领完看到「还剩 0」会以为领取失败。
+        String pendingNote = "";
+        if (!bal.pending.isEmpty()) {
+            double pendingSum = 0;
+            long earliest = 0;
+            for (ZcodePlan.Bucket b : bal.pending) {
+                pendingSum += b.remaining;
+                if (b.effectiveAt > 0 && (earliest == 0 || b.effectiveAt < earliest)) {
+                    earliest = b.effectiveAt;
                 }
+            }
+            pendingNote = "另有 " + Credits.compact(pendingSum) + " 已领取";
+            if (earliest > 0) {
+                pendingNote += "，" + formatDateTime(earliest) + " 起可用";
             }
         }
 
-        if (packages.isEmpty()) {
-            // 有 data 但两处都没有额度：额度为 0。
-            // 不写解释文案（用户要求直接显示额度，不要「没订阅」这类说明）。
-            return new Result(true, 0, "", new ArrayList<Package>(), 0, "");
-        }
-
-        // 单位：ZCode 的额度单位通常是 token 数，统一用「额度」表述，单位留空避免歧义
-        return new Result(true, total, "", packages, nearestExpiry, "");
+        // 单位取第一条的（上游是 token 口径）
+        String unit = packages.isEmpty() ? "" : packages.get(0).unit;
+        return new Result(true, total, unit, packages, nearestExpiry, pendingNote);
     }
 
     private static Result queryRaccoon(Channel channel) throws java.io.IOException {
@@ -750,4 +687,58 @@ public final class Credits {
     public static String formatDate(long ms) {
         return new SimpleDateFormat("MM-dd", Locale.getDefault()).format(new Date(ms));
     }
+
+    /** 带时分的日期（「23:00 起可用」这种提示需要精确到分钟）。 */
+    public static String formatDateTime(long ms) {
+        return new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(new Date(ms));
+    }
+
+    /**
+     * 额度展示：**剩余用精确值（千分位），总额才压缩**。
+     *
+     * <p>为什么这样分：
+     * <ul>
+     *   <li>「剩余」是用户真正要盯的数字（每次调用都在减少），压缩会把它变成
+     *       噪声 —— `499,505,037` 压成 `5亿` 之后，「用掉了 100 万」这件事
+     *       在界面上完全消失，用户会以为额度没被扣；</li>
+     *   <li>「总额」是固定不变的背景信息，压成 `5亿` 反而更易读。</li>
+     * </ul>
+     *
+     * <p>千分位下 9 位数是 `499,505,037`（11 字符），一行放得下，不必压缩。
+     */
+    public static String compact(double v) {
+        return formatNumber(v);
+    }
+
+    /**
+     * 总额展示：走「亿 / 万」压缩，只用于**固定不变的背景数字**。
+     *
+     * <p>`500,000,000` → `5亿`，`3,000,000` → `300万`。
+     */
+    public static String compactTotal(double v) {
+        if (v >= 100_000_000) {
+            return trimTo(v / 100_000_000.0, 2) + "亿";
+        }
+        if (v >= 10_000) {
+            return trimTo(v / 10_000.0, 1) + "万";
+        }
+        return formatNumber(v);
+    }
+
+    /**
+     * 保留至多 {@code maxDecimals} 位小数，**去掉无意义的尾零**。
+     *
+     * <p>`5.00` → `5`，`4.9161` 保留两位 → `4.92`。
+     * 用于压缩**总额**这类背景数字（剩余走精确值，见 {@link #compact}）。
+     */
+    private static String trimTo(double v, int maxDecimals) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return "0";
+        java.math.BigDecimal bd = new java.math.BigDecimal(v);
+        bd = bd.setScale(maxDecimals, java.math.RoundingMode.HALF_UP);
+        bd = bd.stripTrailingZeros();
+        if (bd.scale() < 0) bd = bd.setScale(0);
+        return bd.toPlainString();
+    }
+
+
 }

@@ -24,6 +24,20 @@ import java.util.Map;
  */
 public class JSONObject {
 
+    /**
+     * JSON 的 `null` 值哨兵（与 Android 的 `org.json.JSONObject.NULL` 同名同义）。
+     *
+     * <p>为什么要补这个常量：OpenAI 的协议里「只有工具调用、没有正文」时
+     * `message.content` **必须是 null 而不是空串**（空串会被部分客户端当成
+     * 「有内容但是空的」，从而不执行工具）。产品代码需要能表达这个值，
+     * 而替身以前没有它 —— 于是那段逻辑在桌面上根本编译不过，
+     * 只能退化成「省略字段」或「给空串」，两种情况都不是标准行为。
+     *
+     * <p>序列化：{@link #wrapValue} 会把它归一成 Java `null`，
+     * 于是 {@link JSONWriter} 写出 `null`，与真机一致。
+     */
+    public static final Object NULL = new Object();
+
     private final Map<String, Object> map = new LinkedHashMap<>();
 
     public JSONObject() {
@@ -59,6 +73,8 @@ public class JSONObject {
 
     /** 把嵌套的 JSONObject / JSONArray 归一成 Map / List。 */
     static Object wrapValue(Object value) {
+        // NULL 哨兵 → Java null（序列化时写出裸的 null）
+        if (value == NULL) return null;
         if (value instanceof JSONObject) return ((JSONObject) value).toMap();
         if (value instanceof JSONArray) return ((JSONArray) value).toList();
         return value;

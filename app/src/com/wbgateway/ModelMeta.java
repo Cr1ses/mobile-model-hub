@@ -227,18 +227,4 @@ public final class ModelMeta {
         Info info = lookup(modelId);
         return info == null ? "" : info.specLine();
     }
-
-    /** 已知模型总数（调试 / 统计用）。 */
-    public static int knownCount() {
-        return TABLE.size();
-    }
-
-    /** 全部已知 id（按字母序），供测试断言。 */
-    public static Map<String, String> allNames() {
-        Map<String, String> out = new LinkedHashMap<>();
-        for (String id : new java.util.TreeSet<>(TABLE.keySet())) {
-            out.put(id, TABLE.get(id).name);
-        }
-        return out;
-    }
 }
