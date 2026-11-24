@@ -259,6 +259,10 @@ public final class ZcodeBridge {
         String stopReason = "";
         boolean sawStop = false;
 
+        // ⚠ 这里刻意用 split 而不是 Sse.Reader：本方法拿到的是**已经整段收完**
+        //   的字符串（非流式分支），没有块边界问题；而 split 的语义「按 \n 切成行」
+        //   正是这里需要的。热路径（stream:true）走的是 StreamTranslator，
+        //   它按事件推进、不整段缓冲 —— 两条路径不要互相替换。
         for (String line : sse.split("\n")) {
             String trimmed = line.trim();
             if (!trimmed.startsWith("data:")) continue;
