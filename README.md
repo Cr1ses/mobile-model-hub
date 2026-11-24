@@ -1218,6 +1218,28 @@ GC 抖动恰好会被误认为是「网关卡」。
 > App 里永远看不到上游错误。现在返回的是同一批对象，这些字段在进程内可见。
 > 要**持久化**仍然必须显式 `upsertChannel`（语义没有变）。
 
+### 第二批优化（2026-11-24）：把「每条请求的固定成本」再压一轮
+
+上一批解决的是「不要重复解析同一个东西」。这一批盯的是**每条请求都要走一遍、
+但走得太贵**的几段。全部改动都由新增断言锁住（`VerifyOptimize` 81 → 110 项，
+另加 `Smoke` 11 项真实 socket 冒烟）。
+
+| 位置 | 原来 | 现在 | 为什么值得 |
+|---|---|---|---|
+| 发往上游的请求体整形 | 四个字符串函数串联：`fillModelParams` → `forceStream` → `neutralizePrompt` → `ensureSystemFirst`，每个都 `new JSONObject` + `toString()` | **一次解析、就地改、最多一次序列化**，成品直接是 UTF-8 字节 | WorkBuddy 渠道四个开关全开 → 每条请求 **4 次全量解析 + 4 次全量序列化 + 4 次编码**；`messages` 里通常挂着整段上下文，这是首字延迟里最实的一块 |
+| 中继上游流（WorkBuddy / CodeArts） | 按块读、每块都 `out.flush()` | 字节直传，且**块尾不切断多字节字符** | 中继的语义是「搬字节」，不需要解码；但块边界会停在汉字中间，客户端解码出 U+FFFD |
+| Qoder 流式 | `BufferedReader.readLine()` 逐行转发 | 按 `Sse.Reader` 的**事件**粒度转发 | ① 一行到达就转发 → 一帧被拆成两包时客户端收到半截 JSON；② `: heartbeat` 被拼成 `data:` 帧，客户端解析空帧 |
+| ZCode 流式 | 整段收完 → `anthropicStreamToOpenAi` → 一次性写出 | **边读边转边 flush**（`StreamTranslator`） | 原来 `stream:true` 是假流式：首字延迟 = 整条回答时长，且整段文本在内存里存两份 |
+| 上游读超时 | 只打日志，直接关连接 | 补 SSE 错误帧 + `data: [DONE]` | 流式响应没有 `Content-Length`，直接关连接会被客户端当成**正常结束** —— 被截断的回答看起来像「模型就说这么多」 |
+| 客户端连接 | 处理一个请求就 `close()` | 循环处理，**缓冲里还有下一个请求才继续** | 忽略 `Connection: close` 的客户端会把第二条请求发到同一条连接上；直接关会让它收到 RST 再自动重试，等于把上游多打一次（风控账号上这是真实风险） |
+| 请求行切分 | `split(" ")` | 手写 `splitSpace` | 每条请求编译一次正则 + 分配数组 |
+| JSON 转义 | 控制字符走 `String.format("\\u%04x")` | 查表拼四字符 | 拼错误响应时会命中 `Formatter` |
+
+> 关于「整形合并」有一条必须守住的等价性：新实现与旧的四段串联**顺序完全一致**
+> （参数 → 流式 → 中性化 → system），且「什么都没改」时**原样发送原字节** ——
+> 否则日志里看到的请求体会和客户端实际发的不一致，排障时会误导人。
+> 这条等价性由 `VerifyOptimize` 直接断言（同一条 payload 跑新旧两条路径，比 JSON 相等）。
+
 ## 流式转非流式：为什么「成功但没有动作」比报错更可怕
 
 WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `11101`。网关的做法是
@@ -1272,6 +1294,15 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 > 它读无 BOM 的 UTF-8 会按 ANSI 解码，脚本里的中文注释会被撕成乱码并导致语法错误。
 > 用编辑器改完这两个文件后如果构建突然报「Missing closing '}'」，先检查 BOM 还在不在。
 
+5. **`apksigner` 的输出必须用 `cmd /c` 包起来再判断**（2026-11-24 踩到）：
+   JDK 21+ 运行 `apksigner.jar` 会在 **stderr** 打一行
+   `WARNING: A restricted method in java.lang.System has been called ... org.conscrypt`。
+   脚本开头设了 `$ErrorActionPreference = 'Stop'`，于是「原生命令向 stderr 写一行」
+   被当成**终止错误** —— 表现是签名其实成功了、构建却报失败，且 APK **没有**被拷回项目目录。
+   ⚠ 这个坑的恶劣之处在于：`%TEMP%\wbapk\build\MobileModelHub.apk` 已经是最新的，
+   而项目目录里躺着的是上一个版本 —— 只看「构建失败」很容易误以为是代码问题。
+   现在 `sign` 与 `verify` 两处都先收进变量、再按 `$LASTEXITCODE` 判断。
+
 ## 验证记录
 
 十三组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
@@ -1294,10 +1325,31 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 === 9  Qoder cosy 协议                   PASS  73 / FAIL 0 ===
 === 10 反封号引擎                        PASS  86 / FAIL 0 ===
 === 12 渠道排序                          PASS  30 / FAIL 0 ===
-=== 13 聚合 / 路由 / 鉴权优化（含端到端） PASS  81 / FAIL 0 ===
+=== 13 聚合 / 路由 / 鉴权优化（含端到端） PASS 110 / FAIL 0 ===
+=== 14 冒烟（真实 socket + 真实网关）    PASS  11 / FAIL 0 ===
 
-=== 全部验证通过 ===   （合计 932 项断言）
+=== 全部验证通过 ===   （合计 961 项断言）
 ```
+
+### 14. `verify/Smoke.java` —— 真实 socket 冒烟（11 项）
+
+前十三组都是「把上游换成假服务、直接调静态方法或走内存通路」。这一组刻意反过来：
+**真的起一个网关、真的连 socket、真的跨进程收发字节**，并把结果打成可观测数字：
+
+```text
+观测：流式首字节 2ms，全程 605ms，共 9 次到达
+```
+
+这两个数字就是「是不是真流式」的判据 —— 假流式（攒到最后一次性写出）会让
+首字节 ≈ 全程。同时它盯住三条容易被重构破坏的东西：
+
+- **中继不切断汉字**：响应里不能出现 `U+FFFD`，且五块增量必须都在；
+- **keep-alive / 流水线**：同一条连接里的第二个请求要被处理；
+- **`Content-Length` 与实体字节数一致**（多一字节少一字节都会让客户端挂住）。
+
+> 冒烟里也踩过一次自己挖的坑：第一版手写 `Content-Length: 62` 而正文是 71 字节，
+> 网关严格按声明读 62 字节后继续等剩下的，结果读超时。这不是产品缺陷 ——
+> 恰恰说明「按声明长度读、绝不脑补」是对的。后来改成脚本自己算字节数。
 
 ### 1. `verify/Verify.java` —— 网关本体（123 项）
 
@@ -1315,7 +1367,7 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 scoped 端点失败要能退 `/v3/config`，且 `auto`/`default` 别名与
 出图、补全类模型必须被过滤 —— 这几条错了表现都是「刷新出来少一半或点了没反应」。
 
-### 13. `verify/VerifyOptimize.java` —— 聚合 / 路由 / 鉴权（81 项）
+### 13. `verify/VerifyOptimize.java` —— 聚合 / 路由 / 鉴权（110 项）
 
 这一组给「本轮优化的每一条改动」配一条可执行断言。之所以必须离线锁住，
 是因为它们的 bug 形态全部是「看起来正常」：

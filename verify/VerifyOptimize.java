@@ -1,5 +1,6 @@
 import com.wbgateway.Channel;
 import com.wbgateway.Gateway;
+import com.wbgateway.Sse;
 import com.wbgateway.SseAggregator;
 
 import java.io.ByteArrayInputStream;
@@ -266,6 +267,22 @@ public class VerifyOptimize {
         e2e();
 
         System.out.println();
+        System.out.println("=== 15. 请求整形：一次解析一次序列化，语义与四段串联一致 ===");
+        shaping();
+
+        System.out.println();
+        System.out.println("=== 16. SSE 行/事件扫描器（跨块、心跳、事件边界） ===");
+        sseReader();
+
+        System.out.println();
+        System.out.println("=== 17. 中继不切断多字节字符 + streamAbort 语义 ===");
+        relayAndAbort();
+
+        System.out.println();
+        System.out.println("=== 18. keep-alive：一条连接上的第二个请求不会被丢掉 ===");
+        keepAlive();
+
+        System.out.println();
         System.out.println("=== 结果：PASS " + pass + " / FAIL " + fail + " ===");
         if (fail > 0) System.exit(1);
     }
@@ -425,6 +442,235 @@ public class VerifyOptimize {
         StringBuilder sb = new StringBuilder(body);
         while (sb.length() < n) sb.append(' ');
         return sb.toString();
+    }
+
+    // -----------------------------------------------------------------------
+    // 15. 请求整形：一次解析一次序列化，语义与四段串联一致
+    // -----------------------------------------------------------------------
+    static void shaping() throws Exception {
+        Channel ch = new Channel("wb", "WorkBuddy", "https://www.workbuddy.ai/v2");
+        ch.kind = Channel.KIND_LOGIN;
+        ch.loginType = "workbuddy";
+        ch.accessToken = "tok";
+        com.wbgateway.ModelSpec spec = new com.wbgateway.ModelSpec();
+        spec.maxOutput = 64000;
+        spec.defaultEffort = "high";
+        ch.modelSpecs.put("glm-5.3", spec);
+
+        // 用真实渠道的 Spec（WorkBuddy 四项能力全开），而不是手搓一个替身：
+        // 手搓的替身会与产品定义脱节，正是 README 里记过的「替身差异」坑。
+        com.wbgateway.LoginProviders.Spec cap =
+                com.wbgateway.LoginProviders.specOf(com.wbgateway.LoginProviders.WB_INTL);
+        check("WorkBuddy Spec 是流式唯一+指纹+system 首条",
+                cap != null && cap.streamOnly && cap.promptFingerprintGuard && cap.requiresSystemFirst, "");
+        cap.streamOnly = true;
+        cap.promptFingerprintGuard = true;
+        cap.requiresSystemFirst = true;
+
+        String payload = "{\"model\":\"glm-5.3\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"stream\":false}";
+        byte[] shaped = Gateway.shapeUpstreamPayload(payload, ch, cap);
+        String text = new String(shaped, StandardCharsets.UTF_8);
+        org.json.JSONObject o = new org.json.JSONObject(text);
+        check("整形：补上 max_tokens", o.optInt("max_tokens", 0) == 64000, text);
+        check("整形：补上 reasoning_effort", "high".equals(o.optString("reasoning_effort", "")), text);
+        check("整形：stream 被强制成 true", o.optBoolean("stream", false), text);
+        check("整形：首条补成 system",
+                "system".equals(o.optJSONArray("messages").optJSONObject(0).optString("role", "")),
+                text);
+
+        // 与四段串联的旧实现逐字对齐（顺序：参数 → 流式 → 中性化 → system）
+        String legacy = Gateway.fillModelParams(payload, ch, "glm-5.3");
+        legacy = Gateway.forceStream(legacy);
+        legacy = Gateway.neutralizePrompt(legacy);
+        legacy = Gateway.ensureSystemFirst(legacy);
+        check("整形结果与四段串联完全一致", new org.json.JSONObject(legacy).toString()
+                .equals(o.toString()), legacy);
+
+        // 什么都没改时：必须原样返回（不重新序列化，保证日志与客户端字节一致）
+        byte[] untouched = Gateway.shapeUpstreamPayload(
+                "{\"model\":\"m\",\"messages\":[]}", new Channel(), null);
+        check("无改动时原字节返回",
+                "{\"model\":\"m\",\"messages\":[]}".equals(new String(untouched, StandardCharsets.UTF_8)),
+                new String(untouched, StandardCharsets.UTF_8));
+
+        // 畸形体：原样发出去，不吞请求
+        byte[] badInput = Gateway.shapeUpstreamPayload("not-json", ch, cap);
+        check("畸形请求体原样发出", "not-json".equals(new String(badInput, StandardCharsets.UTF_8)), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // 16. SSE 扫描器
+    // -----------------------------------------------------------------------
+    static void sseReader() throws Exception {
+        // 基本：一个事件一条 data
+        Sse.Reader r = new Sse.Reader(new ByteArrayInputStream(
+                "data: {\"a\":1}\n\ndata: {\"b\":2}\n\n".getBytes(StandardCharsets.UTF_8)), 8192);
+        int n = 0;
+        StringBuilder got = new StringBuilder();
+        while (r.next()) { n += 1; got.append(r.event().data).append('|'); }
+        r.close();
+        check("两条事件被逐个取出", n == 2, String.valueOf(n));
+        check("data 内容正确", "{\"a\":1}|{\"b\":2}|".equals(got.toString()), got.toString());
+
+        // 心跳：注释行不进 data
+        Sse.Reader hb = new Sse.Reader(new ByteArrayInputStream(
+                ": heartbeat\n\ndata: x\n\n".getBytes(StandardCharsets.UTF_8)), 8192);
+        check("心跳事件先到（hasData=false）", hb.next() && !hb.event().hasData, "");
+        check("心跳原文可读", hb.event().rawLine.contains("heartbeat"), hb.event().rawLine);
+        check("心跳之后是真正的 data", hb.next() && "x".equals(hb.event().data), hb.event().data);
+        hb.close();
+
+        // 多行 data 合并
+        Sse.Reader ml = new Sse.Reader(new ByteArrayInputStream(
+                "data: a\ndata: b\n\n".getBytes(StandardCharsets.UTF_8)), 8192);
+        check("多行 data 用 \\n 拼接", ml.next() && "a\nb".equals(ml.event().data), ml.event().data);
+        ml.close();
+
+        // 事件被 TCP 分块切开：仍然只产出一条事件
+        String evt = "data: {\"choices\":[{\"index\":0}]}\n\n";
+        byte[] bytes = evt.getBytes(StandardCharsets.UTF_8);
+        java.io.PipedOutputStream pos = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pis = new java.io.PipedInputStream(pos, 4096);
+        final byte[] all = bytes;
+        Thread writer = new Thread(() -> {
+            try {
+                // 故意把一帧拆成两段写，中间 sleep 让读端先跑到块边界
+                pos.write(all, 0, 10);
+                pos.flush();
+                Thread.sleep(40);
+                pos.write(all, 10, all.length - 10);
+                pos.close();
+            } catch (Exception ignored) {
+            }
+        });
+        writer.setDaemon(true);
+        writer.start();
+        Sse.Reader split = new Sse.Reader(pis, 8192);
+        int splitCount = 0;
+        String splitData = "";
+        while (split.next()) { splitCount += 1; splitData = split.event().data; }
+        split.close();
+        check("跨 TCP 分块的一帧仍然只算一条事件", splitCount == 1, String.valueOf(splitCount));
+        check("跨块事件内容完整", "{\"choices\":[{\"index\":0}]}".equals(splitData), splitData);
+
+        // 汉字跨块（3 字节字符被从中间切开）
+        byte[] cn = "data: 中\n\n".getBytes(StandardCharsets.UTF_8);
+        java.io.PipedOutputStream pos2 = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pis2 = new java.io.PipedInputStream(pos2, 4096);
+        Thread writer2 = new Thread(() -> {
+            try {
+                pos2.write(cn, 0, 7);   // 切在「中」的三字节中间
+                pos2.flush();
+                Thread.sleep(40);
+                pos2.write(cn, 7, cn.length - 7);
+                pos2.close();
+            } catch (Exception ignored) {
+            }
+        });
+        writer2.setDaemon(true);
+        writer2.start();
+        Sse.Reader cnReader = new Sse.Reader(pis2, 8192);
+        String cnData = "";
+        while (cnReader.next()) cnData = cnReader.event().data;
+        cnReader.close();
+        check("跨块汉字不产生 U+FFFD", !cnData.contains("\uFFFD"), cnData);
+        check("跨块汉字完整", "中".equals(cnData), cnData);
+    }
+
+    // -----------------------------------------------------------------------
+    // 17. 中继的 UTF-8 边界 + streamAbort
+    // -----------------------------------------------------------------------
+    static void relayAndAbort() throws Exception {
+        // trimIncompleteUtf8 的返回值语义是「末尾要**保留**多少个字节」。
+        // 汉字「中」= E4 B8 AD（3 字节）：
+        byte[] cn = "中".getBytes(StandardCharsets.UTF_8);
+        check("完整的汉字不需要保留", Gateway.trimIncompleteUtf8(cn, cn.length) == 0, "");
+        check("只剩首字节时保留 1 字节（整块都还不完整）",
+                Gateway.trimIncompleteUtf8(cn, 1) == 1, "");
+        check("剩两个字节时保留 2 字节（仍缺最后一个续字节）",
+                Gateway.trimIncompleteUtf8(cn, 2) == 2, "");
+        byte[] cnWithTail = "中中".getBytes(StandardCharsets.UTF_8);
+        check("完整汉字 + 半截汉字 → 只保留半截的字节数",
+                Gateway.trimIncompleteUtf8(cnWithTail, 4) == 1, "");
+        byte[] ascii = "abc".getBytes(StandardCharsets.UTF_8);
+        check("纯 ASCII 不保留", Gateway.trimIncompleteUtf8(ascii, ascii.length) == 0, "");
+        check("空缓冲不保留", Gateway.trimIncompleteUtf8(ascii, 0) == 0, "");
+
+        // 中继：源里含被切开的汉字，输出必须仍是完整 UTF-8
+        byte[] src = "data: 中文测试\n\n".getBytes(StandardCharsets.UTF_8);
+        java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(src);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        long total = Gateway.relayUpstreamBytes(in, out);
+        byte[] relayed = out.toByteArray();
+        check("中继字节数与输入一致", relayed.length == src.length && total == src.length,
+                relayed.length + "/" + src.length);
+        check("中继内容逐字节一致", java.util.Arrays.equals(relayed, src), "");
+        check("中继输出是完整 UTF-8", new String(relayed, StandardCharsets.UTF_8).contains("中文测试"), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // 18. keep-alive：第二条请求不能被丢
+    // -----------------------------------------------------------------------
+    static void keepAlive() throws Exception {
+        com.sun.net.httpserver.HttpServer up = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 18994), 0);
+        up.createContext("/", ex -> {
+            byte[] resp = "{\"id\":\"x\",\"object\":\"chat.completion\",\"choices\":[]}"
+                    .getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, resp.length);
+            ex.getResponseBody().write(resp);
+            ex.close();
+        });
+        up.start();
+
+        final java.util.List<Channel> channels = new java.util.ArrayList<>();
+        Channel c = new Channel("ds", "假上游", "http://127.0.0.1:18994/v1");
+        c.apiKeys.add("sk-up");
+        c.cachedModels.add("m1");
+        channels.add(c);
+        Gateway.Store store = new Gateway.Store() {
+            public String apiKey() { return "k-123"; }
+            public int port() { return 18993; }
+            public boolean lan() { return false; }
+            public java.util.List<Channel> channels() { return new java.util.ArrayList<>(channels); }
+            public Channel findChannel(String id) { return channels.get(0); }
+            public void upsertChannel(Channel x) { }
+        };
+        Gateway gw = new Gateway(store, new Gateway.Listener() {
+            public void onLog(String line) { }
+            public void onStateChanged(boolean running, int port) { }
+        });
+        gw.start();
+        Thread.sleep(250);
+        try {
+            java.net.Socket s = new java.net.Socket();
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 18993), 3000);
+            s.setSoTimeout(15000);
+            try {
+                // 一次性把两条完整请求写进同一条连接（HTTP/1.1 流水线）
+                String two = "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k-123\r\n\r\n"
+                        + "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k-123\r\n\r\n";
+                s.getOutputStream().write(two.getBytes(StandardCharsets.UTF_8));
+                s.getOutputStream().flush();
+                java.io.InputStream in = s.getInputStream();
+                java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) all.write(buf, 0, n);
+                String text = new String(all.toByteArray(), StandardCharsets.UTF_8);
+                int first = text.indexOf("HTTP/1.1 200");
+                int second = first < 0 ? -1 : text.indexOf("HTTP/1.1 200", first + 1);
+                check("流水线上的第一条请求被处理", first >= 0, "");
+                check("流水线上的第二条请求也被处理（不再直接关连接）", second > first, "");
+            } finally {
+                s.close();
+            }
+        } finally {
+            gw.stop();
+            up.stop(0);
+        }
     }
 
     /** 一次手工 HTTP 交换的结果。 */

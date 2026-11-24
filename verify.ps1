@@ -106,6 +106,11 @@ Write-Host "=== 13/14 聚合 / 路由 / 鉴权优化（SSE tool_calls · usage �
 & java -cp $OUT VerifyOptimize
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
+Write-Host ""
+Write-Host "=== 14/14 冒烟：真实 socket + 真实网关 + 假上游（流式手感 / keep-alive / 汉字）===" -ForegroundColor Cyan
+& java -cp $OUT Smoke
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
 Write-Host "=== 11/11 二维码编码器 ===" -ForegroundColor Cyan
 $env:WB_CLASSES = $OUT
 if (-not $env:WB_QRCODE_MODULE) {

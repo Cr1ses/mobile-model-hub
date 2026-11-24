@@ -341,6 +341,16 @@ public final class ZcodeBridge {
 
     private static void appendChunk(StringBuilder out, String id, long created, String model,
                                     JSONObject delta, String finishReason) {
+        appendChunk(out, id, created, model, delta, finishReason, false);
+    }
+
+    /**
+     * 追加一条 OpenAI chunk。
+     *
+     * @param streamDone 是否补上结束帧 `data: [DONE]`（流路写入时用到）
+     */
+    static boolean appendChunk(StringBuilder out, String id, long created, String model,
+                               JSONObject delta, String finishReason, boolean streamDone) {
         try {
             JSONObject choice = new JSONObject();
             choice.put("index", 0);
@@ -359,6 +369,142 @@ public final class ZcodeBridge {
             chunk.put("created", created);
             chunk.put("model", model);
             chunk.put("choices", choices);
+            out.append("data: ").append(chunk.toString()).append("\n\n");
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * **增量**版转换：喂一个 Anthropic 事件，立刻吐出对应的 OpenAI SSE 文本。
+     *
+     * <h3>为什么需要增量版</h3>
+     *
+     * <p>{@link #anthropicStreamToOpenAi} 是「整段进、整段出」，网关要先把上游
+     * 整条流收完才能开写 —— 于是 ZCode 渠道的 `stream:true` 在客户端看来
+     * **根本不流式**：等了整条回答的时间，最后一次性吐出来。长回答、慢上游时
+     * 这段时间就是硬生生的首字延迟，而且整段文本在内存里要存两份
+     * （原始 SSE + 转换后的 SSE）。
+     *
+     * <p>本类按事件推进：每个 `content_block_delta` 立刻产生一帧并 flush，
+     * 内存里不保留历史（只留少量计数器）。整段版保留给离线验证与非流式分支。
+     *
+     * <h3>行为对齐</h3>
+     *
+     * <p>产出与整段版逐字一致（同样的事件顺序、同样的 id/model/created、
+     * usage 排 `[DONE]` 之前、`[DONE]` 只在见到 `message_stop` 时才发）。
+     */
+    static final class StreamTranslator {
+        private final String fallbackModel;
+        private String id;
+        private final long created;
+
+        private String model;
+        private boolean roleSent;
+        private int promptTokens;
+        private int completionTokens;
+        private String stopReason = "";
+        private boolean sawStop;
+
+        StreamTranslator(String fallbackModel) {
+            this.fallbackModel = fallbackModel == null ? "" : fallbackModel;
+            this.model = this.fallbackModel;
+            this.id = "chatcmpl-zcode";
+            this.created = System.currentTimeMillis() / 1000;
+        }
+
+        /**
+         * 处理一个已解析的 Anthropic 事件。
+         *
+         * @return 应当立即写给客户端的 SSE 文本；null 表示这个事件不产生输出
+         */
+        String onEvent(JSONObject evt) {
+            if (evt == null) return null;
+            String type = evt.optString("type", "");
+            StringBuilder out = new StringBuilder(128);
+
+            if ("message_start".equals(type)) {
+                JSONObject message = evt.optJSONObject("message");
+                if (message != null) {
+                    id = message.optString("id", id);
+                    if (fallbackModel.isEmpty()) model = message.optString("model", "");
+                    JSONObject usage = message.optJSONObject("usage");
+                    if (usage != null) promptTokens = usage.optInt("input_tokens", 0);
+                }
+                if (!roleSent) {
+                    JSONObject delta = new JSONObject();
+                    try {
+                        delta.put("role", "assistant");
+                        delta.put("content", "");
+                    } catch (Exception ignored) {
+                    }
+                    appendChunk(out, id, created, model, delta, null);
+                    roleSent = true;
+                }
+                return out.length() == 0 ? null : out.toString();
+            }
+            if ("content_block_delta".equals(type)) {
+                JSONObject d = evt.optJSONObject("delta");
+                String text = d == null ? "" : d.optString("text", "");
+                if (text.isEmpty()) return null;
+                JSONObject delta = new JSONObject();
+                try {
+                    delta.put("content", text);
+                } catch (Exception ignored) {
+                }
+                appendChunk(out, id, created, model, delta, null);
+                return out.toString();
+            }
+            if ("message_delta".equals(type)) {
+                JSONObject d = evt.optJSONObject("delta");
+                if (d != null) stopReason = d.optString("stop_reason", stopReason);
+                JSONObject usage = evt.optJSONObject("usage");
+                if (usage != null) completionTokens = usage.optInt("output_tokens", 0);
+                JSONObject delta = new JSONObject();
+                appendChunk(out, id, created, model, delta, mapFinishReason(stopReason));
+                return out.toString();
+            }
+            if ("message_stop".equals(type)) {
+                sawStop = true;
+                // usage 必须排在 `[DONE]` **之前**：客户端一看到 [DONE] 就停止读取，
+                // 之后的 usage 会被丢掉（表现是「用量恒为 0」）。
+                if (completionTokens > 0 || promptTokens > 0) {
+                    appendUsageChunk(out, id, created, model, promptTokens, completionTokens);
+                }
+                if (sawStop) out.append("data: [DONE]\n\n");
+                return out.toString();
+            }
+            return null;
+        }
+
+        /** 上游在没发 `message_stop` 就断流时，补上收尾帧（否则客户端会一直挂着）。 */
+        String finishIfNeeded() {
+            if (sawStop) return null;
+            StringBuilder out = new StringBuilder(64);
+            if (completionTokens > 0 || promptTokens > 0) {
+                appendUsageChunk(out, id, created, model, promptTokens, completionTokens);
+            }
+            out.append("data: [DONE]\n\n");
+            return out.toString();
+        }
+    }
+
+    /** 追加一条只带 usage 的 chunk（OpenAI 用它上报用量）。 */
+    static void appendUsageChunk(StringBuilder out, String id, long created, String model,
+                                 int promptTokens, int completionTokens) {
+        try {
+            JSONObject usage = new JSONObject();
+            usage.put("prompt_tokens", promptTokens);
+            usage.put("completion_tokens", completionTokens);
+            usage.put("total_tokens", promptTokens + completionTokens);
+            JSONObject chunk = new JSONObject();
+            chunk.put("id", id);
+            chunk.put("object", "chat.completion.chunk");
+            chunk.put("created", created);
+            chunk.put("model", model);
+            chunk.put("choices", new JSONArray());
+            chunk.put("usage", usage);
             out.append("data: ").append(chunk.toString()).append("\n\n");
         } catch (Exception ignored) {
         }

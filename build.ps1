@@ -102,12 +102,27 @@ if (-not (Test-Path $ks)) {
 }
 
 Write-Host "=== 8/8 签名（apksigner）===" -ForegroundColor Cyan
-& "$BUILD_TOOLS\apksigner.bat" sign --ks $ks --ks-pass pass:android --key-pass pass:android `
-    --out "$OUT\MobileModelHub.apk" "$OUT\app-aligned.apk"
-if ($LASTEXITCODE -ne 0) { throw "apksigner 失败" }
+# ⚠ apksigner 的两条输出（sign / verify）都必须把 stderr 收进变量再判断，
+#   不能直接 `& ... | Select-Object`：
+#   JDK 21+ 会在 stderr 打 "WARNING: A restricted method in java.lang.System
+#   has been called ... org.conscrypt ..."，而本脚本开头设了
+#   $ErrorActionPreference = 'Stop' —— 原生命令向 stderr 写一行就会被当成
+#   终止错误，于是「签名其实成功了，构建却报失败」，且 APK 没被拷回项目目录。
+#   实测于 JDK 25.0.5 + build-tools 34.0.0。
+$signLog = cmd /c "`"$BUILD_TOOLS\apksigner.bat`" sign --ks `"$ks`" --ks-pass pass:android --key-pass pass:android --out `"$OUT\MobileModelHub.apk`" `"$OUT\app-aligned.apk`" 2>&1"
+if ($LASTEXITCODE -ne 0) {
+    $signLog | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    throw "apksigner 失败"
+}
 
-# 校验签名
-& "$BUILD_TOOLS\apksigner.bat" verify --print-certs "$OUT\MobileModelHub.apk" 2>&1 | Select-Object -First 4
+# 校验签名（同样用 cmd 包起来，避免 stderr 触发 Stop）
+$verifyLog = cmd /c "`"$BUILD_TOOLS\apksigner.bat`" verify --print-certs `"$OUT\MobileModelHub.apk`" 2>&1"
+if ($LASTEXITCODE -ne 0) {
+    $verifyLog | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    throw "apksigner 校验签名失败"
+}
+$verifyLog | Where-Object { $_ -notmatch 'WARNING' } | Select-Object -First 4 |
+    ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
 
 Write-Host ""
 Write-Host "=== 拷回项目目录 ===" -ForegroundColor Cyan
