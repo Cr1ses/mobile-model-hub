@@ -110,11 +110,26 @@ public final class ModelMeta {
     /** id → 元信息。 */
     private static final Map<String, Info> TABLE = new HashMap<>();
 
+    /**
+     * 小写 id → 元信息（查表用）。
+     *
+     * <p>⚠ 必须声明在 {@link #TABLE} 旁边、静态初始化块之前：
+     * Java 按**声明顺序**初始化静态字段，而静态块里的 `m(...)` 会往这里 put。
+     * 若把它声明在方法区（静态块之后），第一次查表时 `LOWER` 还是 null，
+     * 类初始化直接抛 `ExceptionInInitializerError` —— 那是 Error 不是 Exception，
+     * 网关的 `catch (Exception)` 兜不住，表现为「请求发过去、连接被关、零字节响应」。
+     */
+    private static final Map<String, Info> LOWER = new HashMap<>();
+
     private static void m(String id, String name, int ctx, int out, boolean img, String efforts) {
         List<String> list = efforts == null || efforts.isEmpty()
                 ? java.util.Collections.<String>emptyList()
                 : Arrays.asList(efforts.split(","));
-        TABLE.put(id, new Info(name, ctx, out, img, list));
+        Info info = new Info(name, ctx, out, img, list);
+        TABLE.put(id, info);
+        // 小写索引（查表用）。同一 id 的大写变体互相覆盖没有影响：
+        // 它们本来就指向同一类元信息。
+        LOWER.put(id.toLowerCase(java.util.Locale.ROOT), info);
     }
 
     static {
@@ -187,20 +202,25 @@ public final class ModelMeta {
     /**
      * 查一个模型 id 的元信息。
      *
-     * @param modelId 上游模型 id
-     * @return 元信息；查不到返回 {@code null}（调用方应原样显示 id）
+     * <h3>为什么要有小写索引</h3>
+     *
+     * <p>原来「查不到就直接返回 null」之后还留着一个
+     * {@code for (entry : TABLE.entrySet()) equalsIgnoreCase} 的全表扫描。
+     * 而 {@code displayNameOf} 对**代理渠道**的模型（`deepseek-chat`、
+     * `llama-3.3-70b` 这类自定义名）永远查不到 —— 于是每次
+     * {@code /v1/models} 都要为每个模型做一次 60 条的全表扫描，
+     * 而 {@code aliasIndex()} 重建时又会放大 N 倍。
+     *
+     * <p>现在静态块里建一张小写索引：两次 {@code HashMap.get} 就够，
+     * 并且顺手修掉 {@code toLowerCase()} 缺 Locale 的隐患（土耳其语环境下
+     * `"I".toLowerCase()` 是 `ı`，`GLM-5.3` 这类带大写 I 的 id 会查不到）。
      */
     public static Info lookup(String modelId) {
         if (modelId == null) return null;
         Info direct = TABLE.get(modelId);
         if (direct != null) return direct;
         // 大小写不敏感的兜底：上游偶有 GLM-5.3 / glm-5.3 混用
-        Info ci = TABLE.get(modelId.toLowerCase());
-        if (ci != null) return ci;
-        for (Map.Entry<String, Info> e : TABLE.entrySet()) {
-            if (e.getKey().equalsIgnoreCase(modelId)) return e.getValue();
-        }
-        return null;
+        return LOWER.get(modelId.toLowerCase(java.util.Locale.ROOT));
     }
 
     /**

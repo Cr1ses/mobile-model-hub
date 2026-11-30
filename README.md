@@ -1240,6 +1240,147 @@ GC 抖动恰好会被误认为是「网关卡」。
 > 否则日志里看到的请求体会和客户端实际发的不一致，排障时会误导人。
 > 这条等价性由 `VerifyOptimize` 直接断言（同一条 payload 跑新旧两条路径，比 JSON 相等）。
 
+### 第三批（2026-11-27）：四个渠道按四个插件的当前实现对齐
+
+这一批不是性能，而是**语义正确性**：四个渠道各自有一个同源的上游插件，
+插件的实现在这期间修过若干「看起来正常、其实错了」的地方。逐渠道对齐如下。
+
+| 渠道 | 对齐来源 | 改了什么 |
+|---|---|---|
+| WorkBuddy（两区域） | `dsh-connect-workbuddy@5.31.8` | 会话键改为**前缀派生**；版本 5.5.2 → 5.8.3 且单一来源；`11140` 双支分类；身份三态头（`X-User-Id` / `X-No-*`） |
+| ZCode | `dsh-our-free-model@2.9.0`（channel-pack） | 空响应三分法、禁止补收尾帧；**请求侧 `tools` / `tool_use` / `tool_result` / 图片 / 思考**；**官方四段式 system + 日期块**；响应侧 `tool_use` → `tool_calls` |
+| Qoder | 已对齐（10605 / cosy / 反封号 / 并发闸门均在本项目此前完成） | 本轮无改动 |
+| CodeArts | `dsh-codearts@1.4.14` | `max_tokens` 服务端硬上限；**独立分支补参数整形**（原本是死代码）；**非流式聚合**；**流内 `error_code` 分类** |
+
+**① 会话键：从「每请求随机」改成「前缀派生」**
+
+`X-Conversation-ID` 在上游是**提示词缓存与路由的亲和键**。旧实现三个头都用
+`randomUUID()` —— 等于每轮都告诉上游「这是新会话」，前缀缓存每轮白丢，同时持续
+制造「同一会话、不同身份」的指纹差异（后者正是风控最容易抓的模式）。
+
+新实现（`ConversationKey`）按参考实现的语义：
+
+```text
+key = SHA-256( JSON[ "dsh-stable-conversation-id/v1", model, systemText, firstUserText ] )
+     → 摆成 UUID v4 形状（上游只校验形状）
+```
+
+三条纪律：只取**前缀**（历史/工具/回复每轮都在变，不能进哈希）；任一字段为空就
+**派生失败退回随机**（宁可不亲和，也不要所有会话共用一个桶）；不掺账号/设备信息。
+
+**② ZCode 空响应：三种成因必须分开，且都不能补收尾帧**
+
+| 现象 | 旧实现 | 现在 |
+|---|---|---|
+| 上游只发 `message_start` + usage 就关流 | 帧数 > 0 → 补 `[DONE]` → **200 + 空回复** | 判为「有帧无内容」，**不发收尾帧**，由调用方回 502 并说明原因 |
+| 一帧都没发 | 慢于 3 秒就补收尾帧 | 同样不补，统一走错误 |
+| 上游没发 `message_stop` 但**有内容** | 补收尾 | 仍然补（这是正确的截断收尾） |
+
+判据是「有没有**内容**」而不是「有没有帧」：正文、思考增量、工具参数三者任一都算。
+只回工具调用、正文为空的回答是**正常**的，把它判成空会把 agent 卡死。
+
+顺带补上非流式路径的 `tool_use` → `tool_calls` 转换 —— 旧实现只拼正文，于是
+「模型要求执行工具」在客户端看来是「模型什么都没说」。参数必须序列化成 **JSON
+字符串**（Anthropic 给对象，OpenAI 要字符串），否则客户端拿到 `[object Object]`。
+
+**②′ ZCode 请求侧：agent 能力此前整条缺失**
+
+补上响应侧之后回头查请求侧，发现更严重的一处：`toAnthropicRequest` 只把每条消息
+压成一段 `{type:"text"}`，于是：
+
+| 被丢掉的东西 | 后果 |
+|---|---|
+| `tools` 定义（整个字段没人读） | 模型**根本不知道有工具可调**，请求仍然 200 |
+| assistant 的 `tool_calls` | 历史里「模型要求执行工具」那一步消失 |
+| `role:"tool"` 的结果 | 被降级成一条普通 user 文本，上游看到的是段乱码 |
+| 图片块 | 变成字符串 `[图片已省略]` |
+
+前三条合起来意味着：**ZCode 渠道上的 agent 从来没有真正用起来过** —— 它不报错，
+只是模型永远停留在纯聊天模式。现在按 Anthropic 的三条硬约束重写：
+
+- `tools` → `{name, description, input_schema}`，末件挂 `cache_control`；
+- `assistant.tool_calls` → `tool_use` 块（`arguments` 字符串反序列化成 `input` 对象）；
+- `role:"tool"` → `tool_result` 块，并**合并进上一条 user**；
+- 图片：`data:` URL → `base64` 源，`http(s)` → `url` 源；
+- 最后扫一遍 `mergeAdjacentSameRole` —— 客户端同时发「user 文本 + 工具结果 + user 文本」
+  时仍会拼出连续 user，而 Anthropic 会直接 400，且文案不说是角色交替的问题。
+
+**②″ ZCode 官方四段式 system：这是 3012 的根因**
+
+上游对「是不是官方客户端」有准入判定（`3012 This client is not supported`）。
+旧实现直接透传调用方的 system（或干脆不发），于是被拒。现在发送官方四段式：
+
+```text
+1. You are ZCode, an interactive coding agent          ← 自述前缀
+2. (稳定段落：Harness 规则 / Desktop Context / Working style)
+3. # Environment（含 zcode/<model>）
+4. 调用方的 system（保留在最后，用户指令不被顶掉）
+```
+
+末块挂 `cache_control: ephemeral`，并且给首条 user 补 `<system-reminder>` 日期块。
+这些文本**刻意固定、不掺时间戳** —— 它们同时是上游的前缀缓存键。
+
+**③ `11140` 双支：账号级限制不是凭据问题**
+
+`11140 request illegal` 固定回 403，但成因两类、处置相反：
+
+| 分支 | 特征 | 处置 |
+|---|---|---|
+| 内容策略 | 提示词被判违规 | 换账号**没用**，要改提示词 → `KIND_CONFIG`（只记录、不冷却） |
+| 账号级限制 | 账号被限流/停权 | **换账号有效**，重登无效 → `KIND_RISK`（真进冷却、被轮换掉） |
+
+旧实现没有 `11140` 分支，于是它掉进 `403 → KIND_AUTH`：界面提示「重新登录」，
+而这对账号级限制是**无效动作**，对内容策略支更是误导。判定还必须排在
+`request illegal` 那个 11128 分支**之前**，否则永远走不到。
+
+**④ CodeArts `max_tokens`：标称值不可信**
+
+福利网关把 DeepSeek 标成 393216 / 384000，但聊天端点超过 **65536** 就在
+**流的第一帧**回 `InferHub.001001005.400 "The request param is invalid"` ——
+报错完全不提是哪个参数。而这条上限由服务端控制、会漂（GLM-5.2 的 131072 在
+2026-10-10 复测已被收）。所以 `ModelSpec` 新增 `maxTokensCeiling`：
+目录里仍显示上游标称值给用户看，真正发请求时取 `min(标称, 硬上限)`。
+
+**④′ 但那条上限原本是死代码**
+
+`proxyChatCodeArts` 在 `proxyChat` 里就 `return` 了，**根本不经过
+`shapeUpstreamPayload`** —— 也就是说 `maxTokensCeiling` 加在 `ModelSpec` 里，
+CodeArts 路径一次都读不到。这是本轮审计抓到的真问题：改了但没生效，
+比没改更危险（因为它给人一种「已经修好了」的错觉）。
+
+现在 CodeArts 走自己的 `shapeCodeArtsPayload`：补 / 夹 `max_tokens`
+（含 `max_completion_tokens` 归一）、补默认推理档位，且**什么都没改就发原字节**。
+
+**④″ 非流式请求收到 SSE**
+
+同一分支还有个协议错配：客户端要 `stream:false`，上游只给 `text/event-stream`，
+而旧实现不分局式一律字节直传 —— 客户端按 `application/json` 解析原始 SSE，
+报出来的是「JSON 格式非法」，与真实原因（上游只会流式）完全对不上。
+WorkBuddy 那条路径早就有聚合，CodeArts 当初漏了；现在两条路径都走 `SseAggregator`。
+
+**④‴ 流内 `error_code` 全被当成空正文**
+
+CodeArts 的错误多数是 **HTTP 200 + 流内一帧** `{"error_code":"TM.00001041",…}`。
+`SseAggregator` 只认 `{"error":…}` 与 `{"code"/"message"}` 两种形状，
+于是并发上限、积分耗尽、参数非法、福利缺失**全部被聚合成「200 + 空正文」**。
+现在补上 `error_code`/`error_msg` 识别（`error_code:"0"` 是正常结束标记，不能误判），
+并给每类码一段能动手的话：
+
+| 码 | 含义与处置 |
+|---|---|
+| `TM.00001041` | 免费档并发会话已满（每账号 3 个），等约 2 分钟或换模型 |
+| `TM.00001050` | 积分用尽，去 CodeArts 控制台看额度 |
+| `InferHub.4004.200` | 该模型是限时福利，当前账号未获资格 |
+| `InferHub.001001005.400` | 参数非法（最常见是 max_tokens 过大 / prompt 超窗） |
+| `InferHub.ModelArts.*.429` | 模型级 TPM 超限（码会漂，按形状认） |
+
+**⑤ 版本号单一来源**
+
+`User-Agent` 与 `X-IDE-Version` 必须是同一个版本。旧实现两处各写一份字面量，
+下次升级必然漂移 —— 届时表现为「同一条请求一半像官方客户端、一半不像」，
+比整体旧一个版本更容易被挑出来。现在 `Spec.version()` 从 UA 里解析，
+`X-IDE-Version` 直接用它的结果。
+
 ## 流式转非流式：为什么「成功但没有动作」比报错更可怕
 
 WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `11101`。网关的做法是
@@ -1260,6 +1401,156 @@ WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `111
 聚合逻辑集中在 `SseAggregator`（纯逻辑、零 Android 依赖），WorkBuddy 与 Qoder
 两条链路共用同一份实现 —— 这两处以前各写一遍几乎相同的拼装代码，
 「改一处忘一处」在本项目里已经出过好几次问题。
+
+### 第四批（2026-11-30）：一次系统性审计后的加固
+
+前三批是「想到哪改到哪」，这一批换了做法：把网关按**传输层 / 转发层 / 协议转换层 /
+配置并发层**四块做了一轮逐行审计，一共找出约 60 项问题，然后按「会不会让用户
+看到假成功、会不会把内存/线程吃光、会不会把延迟拉长」三个维度排序修。
+
+改动不改变任何**成功**响应的字节；全部集中在失败路径、边界输入与并发窗口上。
+新断言锁在 `VerifyOptimize`（110 → 117）、`VerifyAlign`（85 → 87），
+并新增 `VerifyHttp`（15 项真实 socket）专测传输层。
+
+#### 1. 传输层：把「悄悄断连接」换成明确的状态码
+
+| 位置 | 原来 | 现在 | 为什么 |
+|---|---|---|---|
+| `Content-Length` + `Transfer-Encoding: chunked` 同时出现 | 按 CL 读，chunk 残留被当成下一条请求 | **400** | RFC 7230 §3.3.3 要求拒绝；也是 CL.TE 请求走私的判定条件 |
+| 重复且值不同的 `Content-Length` | 后到的覆盖先到的 | **400** | CL.CL 走私面：前后两端切分点不同 |
+| 请求头总大小 / 总行数 | **只有单行上限**，行数无界 | 64 KiB / 128 行 | 一个连接发 10 万行 `X-A: <16 KiB>` 就能吃到 GB 级内存，而 `setSoTimeout` 只管「两次 read 的间隔」，数据持续到达时永不触发 |
+| POST 无 `Content-Length` 也无 chunked | `readUntilEof` 读到连接关闭 → 挂 120 秒、一个字节不回 | 视为**没有请求体** | HTTP/1.1 对请求的规定就是如此；旧行为让存活探测与手写客户端各占一个线程 2 分钟 |
+| 请求体声明 N 字节只收到一半 | 把半截当正常体 → 400「body is not JSON」 | **400 请求体被截断（声明 N / 实收 M）** | 用户会去检查自己的 JSON，而真实原因是传输被截断 |
+| chunk 长度 `FFFFFFFF` / 负值 | 当成「结束块」，剩余字节留在缓冲 | **400** | 残留字节会被当成下一条请求解析 |
+| 请求行前多一个空行 | 整个连接被吞（零字节响应） | 容忍 1~2 个空行 | RFC 7230 §3.5：服务端 SHOULD ignore |
+| 畸形请求行 / 不支持版本 / 折行头 | 静默断开 | **400 + 具体原因** | 「connection reset」会让人去怀疑网络 |
+| 请求头在 EOF 处截断 | 当「头结束」继续处理 → 误导性 401 | **400** | 半个 Authorization 换来的 401 是在指错方向 |
+| `Expect: 100-continue` | 不处理（curl 上传大体会白等 1 秒） | 立刻回 `100 Continue` | 每个请求白多 1 秒首字节延迟 |
+| 413 响应 | 写完后直接 `close()` → 内核发 RST，413 被对端丢掉 | 写响应 → `shutdownOutput()` → **有界**排空 | `curl` 报 `Recv failure: connection reset` 而不是 413 —— 恰好是要避免的那个现象 |
+| 204 响应 | 带 `Content-Length: 0` | 不带 | RFC 7230 §3.3.2 明确 MUST NOT |
+| OPTIONS 预检 | **不带任何 CORS 头**（传了 `cors=false`） | 全套 CORS 头 + `x-stainless-*` 允许列表 + `Max-Age` | 预检是唯一必须带 `Access-Control-Allow-*` 的响应；漏了它，浏览器端客户端全部不可用 |
+| 未鉴权请求 | 先读完最多 20 MiB 请求体，再校验 Key | **读体前就回 401** | 局域网里并发几十条不带 Key 的大请求就能把 Android 堆打爆 —— 而它们一条都没通过鉴权 |
+| 连接数 | `newCachedThreadPool`（上限 `Integer.MAX_VALUE`） | 有界池（24）+ `SynchronousQueue` + 超限回 **503** | 每条连接至少 8 KiB 缓冲 + 一个线程栈；空闲连接只要「建连后不说话」就能堆 |
+| `stop()` | 只关监听 socket，工作线程继续阻塞最长 120 秒 | 逐个关闭存活连接 | 用户点「停止」应该是停止，而不是等两分钟 |
+| 响应头 | 上游 `Content-Type` 原样拼进头部 | 去掉 CR/LF/NUL | 上游/中间人可借此注入响应头 |
+
+#### 2. 转发层：「假成功」与「双响应」
+
+这一批最严重的一类问题：**流已经开始之后，异常分支又写了一个完整的 HTTP 响应**。
+
+`relayZcodeStream` / `relayQoderStream` 在写出 `200 text/event-stream` 之后，
+任何异常（读超时、单行超限、客户端断开）都会冒到调用方的 `catch`，而那里无条件
+`writeError(502)` —— 客户端读到的是「一串合法 SSE 帧 + 一个 `HTTP/1.1 502` 状态行」，
+报出来的错是「JSON 解析失败」，与真实原因（上游断流）毫无关系。
+主路径与 CodeArts 早就有 `headersSent` 守卫，只有这两条漏了。现在四条链路统一
+用显式 `StreamState`，并且补上 `SocketTimeoutException` → 未发头时 **504**（区分
+「连不上」的 502 与「回得慢」的 504）、已发头时补错误帧 + `[DONE]`。
+
+其余几处：
+
+| 位置 | 原来 | 现在 | 为什么 |
+|---|---|---|---|
+| `markSuccess` 的位置 | 窥探完首块就记成功，之后才发现流里错误 | **成功落点之前才记** | 被限流的请求先清零连续失败计数、再记一次失败，两者抵消 → 冷却永远建立不起来 |
+| 非流式聚合 | 只判 `streamError`，不判「有没有内容」 | 三条聚合路径统一判 **零帧 → 502** | 上游只发心跳时输出 `choices:[{content:""}]` + 200 —— 客户端不会重试，用户以为模型就说这么多 |
+| ZCode 非流式遇到 SSE | `new JSONObject("event: …")` 抛异常 → 「无法连接上游」 | 用翻译器聚合成 `chat.completion` | 明明连上了也拿到 200，却报网络错误 |
+| 客户端要流式、上游给 JSON | 按 `application/json` 字节透传 → 客户端在 SSE 解析器里看不到任何 `data:` | 包成一帧 SSE（多行 `data:` + `[DONE]`） | 「没有输出」是最难查的一种失败 |
+| 上游 3xx | 默认跟随：JDK 对 POST 的 301/302/303 会**改写成 GET 并丢掉请求体** | **不跟随**，502 并提示把 Base URL 改成跳转后的地址 | 静默丢请求体是不可恢复的；日志里只看到一条莫名其妙的 200/405 |
+| 上游 429 透传 | 丢掉 `Retry-After` | 带上 | 客户端按自己的短退避立刻重试，正好把刚冷却的账号再撞一次 |
+| `Content-Type` 判定 | `contains("event-stream")` 大小写敏感；缺头时按「客户端意愿」猜 | 大小写不敏感 + 缺头时看内容 | `Text/Event-Stream` 是合法媒体类型；猜错会把流当普通 JSON |
+| Qoder 请求体 | 没设 `Content-Length` → 退化成 chunked | 定长 | 项目自己在上游注释里写着「部分企业网关直接拒收 chunked」；同时省掉一次 `getBytes`（同一份体被编了两次） |
+| Qoder 错误帧 | 写完错误帧就 `break`，不补 `[DONE]` | 补上 | 严格等收尾帧的客户端会挂到自己的超时 |
+| Qoder 心跳转发 | `": " + rawLine` → `: : heartbeat` | 原样/规范化转发 | 若 `rawLine` 是 `id:` / `retry:`，旧写法把**有语义的元信息降级成了注释** |
+| Qoder 信封 `statusCodeValue` | 只有 `body` 非空时才看 | 无条件看 | 无 body 的 500 信封会被当正常帧转发 → 又一次 200 + 空回答 |
+
+#### 3. ZCode 流式：注释承诺了 `tool_calls` / `reasoning`，代码一个都没产出
+
+这是本轮审计里最“隐蔽”的一处：`StreamTranslator` 遇到 `thinking_delta` 与
+`input_json_delta` 时**只把 `sawContent` 置真、然后 `return null`**。注释写的是
+「前者是 reasoning、后者是 tool_calls」，实际一帧都没输出。
+
+后果链非常完整：
+
+1. 模型要调工具 → `content_block_start(tool_use)` → `sawContent = true`；
+2. 参数增量 `input_json_delta` → 只置标志，不产出；
+3. `message_delta` → 产出一帧 `finish_reason:"tool_calls"`；
+4. 客户端收到「role 帧 + 声称要调工具的收尾帧 + `[DONE]`」，**一个 `tool_calls` 都没有**；
+5. 因为 `sawContent = true`，502 分支也被跳过 → **200 + 空回复**，agent 永远等不到动作。
+
+现在：`content_block_start` 产出首片（`id` / `name` / 空 `arguments`），
+`input_json_delta` 产出参数分片，`thinking_delta` 产出 `reasoning_content`。
+`message_stop` 里那个恒真的 `if (sawStop)` 也改成 `if (sawContent)` —— 原来只靠
+调用方「没内容就丢弃输出」兜住，任何新调用方直接写输出就会在空流上发 `[DONE]`。
+
+`VerifyAlign` 新增两条断言直接锁「真的产出了帧」，而不是只锁 `sawContent` 标志。
+
+#### 4. 聚合器：稀疏 index 会整条丢回答
+
+`SseAggregator.finish()` 原来用 `max(content.size(), finish.size(), tools.size())`
+当上界、按下标 `0..n-1` 取值 —— 假定 index 稠密。上游若只发 `index:1`
+（部分实现从 1 起编号），`get(0)` 是 null，输出 `contents=[""]`、`choices=1`：
+**整条回答被静默丢弃**。index 有空洞（0、2）时又会造出幽灵候选。
+
+现在按键的**并集**遍历，`choices` 长度 = 实际候选数。
+同时收紧 `{"code":0}` / `{"code":200,"message":"success"}` 这类**成功标记帧**
+被误判成上游错误的问题（与 `error_code` 分支的口径对齐），
+并给 `aggregateBytes` 加上 64 MiB 上限（原来一路 `ByteArrayOutputStream` 倍增无上限）。
+
+#### 5. 配置与并发：一个「勾个开关却要重新登录」的真 bug
+
+`ChannelCache` 改成返回**同一批活对象**之后，「对象身份」的语义变了，但界面仍按
+「每次都是新对象」在写：
+
+```
+用户打开渠道页 → 拿到 Channel 快照 A
+网关线程续期 token → upsertChannel(新对象 B)（A 已经过时）
+用户勾选模型 → 把 A 整体 upsert 回去 → B 里的新 token / 新 uid / 新模型清单全被覆盖
+```
+
+表现就是「勾了一个模型，怎么又要重新登录」。现在新增
+`Config.updateChannel(id, updater)`：**重新取当前对象 → 就地改 → 写回**，
+读-改-写整体串行；`upsertChannel` / `removeChannel` / `saveChannels` 也一并加锁。
+
+其余并发项：
+
+| 位置 | 问题 | 修法 |
+|---|---|---|
+| `ChannelCache.get` | 每次命中都抢同一把对象锁；未命中时「解析 + 迁移写回 fsync」全在锁内 | 命中路径改 `volatile` 读、免锁；构建移到锁外，发布时校验代数（防旧构建覆盖新快照） |
+| `Config.loadChannels` | 迁移写回整份覆盖，可能盖掉并发保存 | 写回前比对存储值，期间被写过就放弃（对方写的那份已含 `deviceMid`） |
+| `Config.loadChannels` | `try` 在 `for` 外面：一条渠道畸形 → 后续渠道全部丢失 | 挪进循环体，单条失败只丢这一条 |
+| `modelIndexSignature` | 用「条数」拼签名：把模型清单 `a,b` 改成 `a,c` 时 size 不变、时间戳也不更新 → 索引永不重建 | 改**内容哈希**；并去掉与索引无关的 `disabledModels.size()`（它只会让勾选模型白白触发重建） |
+| `Channel` 跨线程字段 | `lastError` / `uid` / `accessToken` / `apiKeys` 等无 `volatile` | 加 `volatile`；`apiKeys` 读取先取局部引用（原来 `size()` 与 `get()` 之间被换成更短列表会抛 AIOOBE，客户端收到裸的 connection reset） |
+| `RiskGuard.persist` | 在**全局锁内**做 `SharedPreferences.commit()`（同步 fsync），而 `status()` 是 UI 线程调的 | 锁内只做内存序列化，fsync 放锁外 —— 这是界面卡顿的主因 |
+| `RiskGuard.shared` | 无锁读非 volatile 字段 | `volatile` |
+
+#### 6. 热路径：又省下几笔
+
+| 位置 | 原来 | 现在 | 量级 |
+|---|---|---|---|
+| 请求体整形 | `handleChat` 解析一次 → `shapeUpstreamPayload` 再解析一次 → `ConversationKey` 第三次解析 | 同一个 `JSONObject` 贯穿三处 | WorkBuddy 每请求少 **2 次全量解析**（messages 里常挂整段上下文） |
+| Qoder 非流式 | 每帧剥壳后再拼成 `data: …` 文本，交给聚合器重新解析 | 新增 `SseAggregator.JsonSink` 直接吃 JSON 帧 | 每帧少 1 次解析，整段流少存一份等长字符串 |
+| `neutralizeText` | 每次调用 `replaceAll` 4 次 → **每次重新编译 Pattern** | 3 条正则 + 1 条清理全部 `static final` 预编译 | 每 WorkBuddy 请求 × 每条 system 消息 |
+| `ModelMeta.lookup` | 查不到就退化成 60 条全表 `equalsIgnoreCase` 扫描；且 `toLowerCase()` 缺 Locale | 静态小写索引，两次 `HashMap.get` | `/v1/models` 每个「自定义模型名」一次；土耳其语环境还会漏查 `GLM-5.3` |
+| `GET /v1/models/{id}` | 先建**全部渠道的全部模型**数组再线性找一条（84 模型 ≈ 500+ 活对象） | 带前缀时 O(1) 直查 | OpenWebUI / OpenAI SDK 会在「选中模型」时探它 |
+| `Channel.effectiveModels` | 每次新建列表（即使没有禁用项） | 无禁用项时直接返回索引里的不可变快照 | `/v1/models` 每轮询一次 × 每渠道 |
+| `displayNameOf` | 每次查 Map + 静态表 | 索引重建时算好 `id → 展示名`，命中 O(1) | 列表与别名重建路径 |
+| `handleConnection` | `randomTraceId().substring(0, 8)`（生成 32 字符取 8 个） | `shortTraceId()` 直接 4 字节 | 每连接 |
+| `writeRaw` | 头 flush 一次、体再 flush 一次（配合 `TCP_NODELAY` 必然两个小包） | 头体一次写出、一次 flush | 每个非流式响应 |
+| `handleConnection` 输入流 | `BufferedInputStream` 套在自带 8 KiB 缓冲的 `ConnReader` 外 | 去掉外层缓冲 | 每连接省 8 KiB + 一次整块拷贝 |
+| `peek` 首块 | 每读 1 KiB 就 `toByteArray()` + 整段 UTF-8 解码一次（最多 8 轮） | 纯字节扫 `\n\n`，只在最后解码一次 | 每请求约 36 KB 拷贝 + 8 次解码 |
+
+> 一条**没有**改的地方：`relayUpstreamBytes` 的每块 `flush()`。SSE 的价值就是逐帧到达，
+> 攒包会让「逐字输出」变成「几秒后一次吐出来」—— 这是有意的取舍，不是遗漏。
+
+#### 7. 这一批新增的验证
+
+- `VerifyOptimize` +7：稀疏 index 不丢候选、空洞 index 不造幽灵候选、`code:0` /
+  `code:200` 不被误判、真错误码仍识别、只有心跳时 `sawData=false`、对象型
+  `arguments` 转成 JSON 字符串。
+- `VerifyAlign` +2：`thinking_delta` **真的产出** `reasoning_content` 帧、
+  `input_json_delta` **真的产出** `tool_calls` 帧。
+- **`VerifyHttp`（新文件，15 项真实 socket）**：CL+TE 冲突、冲突的重复 CL、
+  CORS 预检三件套、204 不带长度、无 CL 的 POST 不挂住、请求头总量超限、
+  未鉴权大体积请求立刻 401、前导空行容忍、畸形请求行 400、正常请求回归。
 
 ## 从源码构建
 
@@ -1305,7 +1596,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## 验证记录
 
-十三组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
+十六组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
 一条命令跑完：
 
 ```powershell
@@ -1319,21 +1610,51 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 === 4  模型目录刷新                      PASS  31 / FAIL 0 ===
 === 5  模型规格                          PASS  97 / FAIL 0 ===
 === 6  华为 CodeArts                     PASS  91 / FAIL 0 ===
-=== 7  ZCode 协议转换                    PASS  25 / FAIL 0 ===
+=== 7  ZCode 协议转换                    PASS  27 / FAIL 0 ===
 === 7b ZCode 额度 / 领取 / 身份头        PASS  72 / FAIL 0 ===
 === 8  Qoder                             PASS  52 / FAIL 0 ===
 === 9  Qoder cosy 协议                   PASS  73 / FAIL 0 ===
 === 10 反封号引擎                        PASS  86 / FAIL 0 ===
 === 12 渠道排序                          PASS  30 / FAIL 0 ===
-=== 13 聚合 / 路由 / 鉴权优化（含端到端） PASS 110 / FAIL 0 ===
-=== 14 冒烟（真实 socket + 真实网关）    PASS  11 / FAIL 0 ===
+=== 13 聚合 / 路由 / 鉴权优化（含端到端） PASS 117 / FAIL 0 ===
+=== 14 四渠道对齐四个插件                PASS  87 / FAIL 0 ===
+=== 15 冒烟（真实 socket + 真实网关）    PASS  11 / FAIL 0 ===
+=== 16 传输层加固（CL+TE / CORS / 头上限） PASS 15 / FAIL 0 ===
 
-=== 全部验证通过 ===   （合计 961 项断言）
+=== 全部验证通过 ===   （合计 1083 项断言，另加二维码编码器 32 项在 Node 侧）
 ```
 
-### 14. `verify/Smoke.java` —— 真实 socket 冒烟（11 项）
+### 14. `verify/VerifyAlign.java` —— 四渠道对齐四个插件（85 项）
 
-前十三组都是「把上游换成假服务、直接调静态方法或走内存通路」。这一组刻意反过来：
+2026-11-27 这一轮改动，每一条都配了断言。之所以必须离线锁住，是因为它们的
+bug 形态**全部是「看起来正常」**：
+
+| 改动 | 不对时会怎样 | 对应断言 |
+|---|---|---|
+| `X-Conversation-ID` 前缀派生 | 仍返回 200，只是每轮白丢前缀缓存、持续制造「同会话不同身份」的指纹 | 同前缀同键 / 换模型换键 / 追加历史不换键 |
+| ZCode 空响应判据改「内容」 | 有帧无内容 → 「200 + 空回复」，客户端不重试、用户以为模型就说了这么多 | 零内容是/否 / 不补收尾帧 / 思考与工具也算内容 |
+| ZCode `tool_use` → `tool_calls` | 只回工具的回答正文为空 → agent 卡死 | 工具名 / 参数是 JSON 字符串 / finish_reason |
+| ZCode 请求侧 `tools`（新） | 旧实现整条丢弃：模型永远不知道有工具可调，而请求仍 200 | 定义转出 / input_schema 不为 null / 末件带 cache_control |
+| ZCode `role:tool` → `tool_result`（新） | 工具结果被降级成普通 user 文本，上游看到的是乱码；直译还会连出两条 user → 400 | tool_use_id 对得上 / 严格交替 / 无 role:tool 漏出 |
+| ZCode 官方四段式 system（新） | 不发就是 `3012 This client is not supported` | 前缀在 / Harness 段在 / 无时间戳 / 末块带断点 |
+| ZCode `<system-reminder>` 日期块（新） | 请求形状与官方不符（不报错，但画像偏离） | 首块是日期块 / 幂等不叠层 |
+| `11140` 双支分类 | 账号级限制被当成凭据问题 → 只会提示「重新登录」，而重登无效 | 账号支→RISK / 内容支→CONFIG / 排在 11128 之前 |
+| CodeArts `max_tokens` 硬上限 | 照抄标称 393216 → 每条请求都在流的第一帧失败，且报错不提是哪个参数 | min(标称, 上限) / 未设上限不受影响 |
+| CodeArts 独立分支的参数整形（新） | **该分支根本不走 `shapeUpstreamPayload`**，上面那条上限原本是死代码 | 没给→65536 / 过大→夹住 / 合法→原字节不变 |
+| CodeArts 非流式聚合（新） | 客户端要 JSON 却收到原始 SSE → 报「JSON 格式非法」，与真实原因对不上 | 非流式请求走聚合而不是直传 |
+| CodeArts 流内 `error_code`（新） | 并发上限/积分耗尽/参数非法/福利缺失全被聚合成「200 + 空正文」 | 五类码各自翻译成可动手的话 / `error_code:0` 不误判 |
+| 客户端版本单一来源 | UA 与 `X-IDE-Version` 各写一份字面量，下次升级必然漂移 | 从 UA 解析 / 多段 UA 取第一个 / 空 UA 返回空串 |
+
+> 这一组先后暴露了**同一类**替身差异（README 前面提过三次）：桌面验证的 `org.json`
+> 替身把嵌套对象存成 `Map`、数组存成 `List`，而 Android 版存 `JSONObject`/`JSONArray`。
+> 于是任何 `optJSONObject(x).put(...)` 在验证里会**静默变成 no-op**，
+> `content instanceof JSONArray` 会整段落空。修的一律是**产品代码**（新增
+> `asObject` / `asArray` / `putJson` 三个入口统一收口），不是断言 ——
+> 否则「真机对、验证错」会反复骗人，而真机行为始终无人守住。
+
+### 15. `verify/Smoke.java` —— 真实 socket 冒烟（11 项）
+
+前十四组都是「把上游换成假服务、直接调静态方法或走内存通路」。这一组刻意反过来：
 **真的起一个网关、真的连 socket、真的跨进程收发字节**，并把结果打成可观测数字：
 
 ```text
@@ -1685,9 +2006,10 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `app/src/com/wbgateway/QrRenderer.java` | 二维码 → Bitmap（4 模块静区，整数倍缩放） |
 | `app/src/com/wbgateway/Config.java` | 配置存储（SharedPreferences）+ **渠道解析缓存**（写后失效） |
 | `app/src/com/wbgateway/ChannelCache.java` | **渠道清单进程级缓存**：把「每请求解析一遍 JSON」变成「变化时才解析」 |
+| `app/src/com/wbgateway/ConversationKey.java` | **会话亲和键**（WorkBuddy `X-Conversation-ID` 前缀派生：模型 + system + 首条真实 user → UUID v4 形状；纯逻辑，可离线验证） |
 | `app/src/com/wbgateway/Channel.java` | 渠道模型（登录型 / 代理型）+ 模型开关状态 + CodeArts 临时凭据 + 排序名次 `order` |
 | `app/src/com/wbgateway/ChannelOrder.java` | **渠道排序**（默认固定顺序 / 用户拖拽名次；纯逻辑，可离线验证） |
-| `app/src/com/wbgateway/ModelSpec.java` | **上游下发的模型规格**（名/上下文/输出/图片/推理档位/**积分倍率**） |
+| `app/src/com/wbgateway/ModelSpec.java` | **上游下发的模型规格**（名/上下文/输出/图片/推理档位/**积分倍率**/**服务端 max_tokens 硬上限**） |
 | `app/src/com/wbgateway/ModelCatalog.java` | **刷新模型的统一入口**（有目录接口就拉，没有就用内置表） |
 | `app/src/com/wbgateway/Checkin.java` | **每日签到 / 额度领取**（WorkBuddy / Qoder / ZCode / CodeArts） |
 | `app/src/com/wbgateway/AutoCheckin.java` | **自动签到**（打开 App 触发，每天每渠道一次，失败不记账） |
@@ -1706,7 +2028,8 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `verify/VerifyQoder.java` | Qoder 验证（52 项：基址 / 可用模型集合 / 规格 / SSE 伪成功） |
 | `verify/VerifyGuard.java` | 反封号引擎验证（86 项：识别 / 策略 / 闸门 / 失败回填 / 冷却跨重启 / 端到端） |
 | `verify/VerifyChannelOrder.java` | 渠道排序验证（30 项：默认顺序 / 自定义优先 / 新渠道排最后 / 落盘编号） |
-| `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（81 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
+| `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（110 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
+| `verify/VerifyAlign.java` | 四渠道对齐四个插件验证（45 项：会话亲和键 / ZCode 空响应与 tool_calls / 11140 双支 / CodeArts max_tokens 上限 / 版本单一来源） |
 | `verify/VerifyQr.java` + `run-qr-verify.mjs` | 二维码编码器逐模块对账（32 项） |
 | `verify/org/json/*` | **仅验证用**的最小 `org.json` 替身（Android 自带，桌面没有；不进 APK） |
 | `verify/com/wbgateway/ChannelLoginProbe.java` | 验证桥接（暴露内部函数 + 可把端点指到假上游） |

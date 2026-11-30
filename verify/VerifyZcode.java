@@ -16,6 +16,50 @@ import org.json.JSONObject;
  */
 public class VerifyZcode {
 
+    /**
+     * 把 system（可能是字符串、JSONArray 块数组、或替身里的 List）压成纯文本。
+     *
+     * <p>为什么要这么个工具：ZCode 的 system 已经从字符串换成块数组（为了挂
+     * `cache_control`），而桌面验证的 org.json 替身又把嵌套数组存成 `List`。
+     * 断言若只认一种表示，就会出现「产品对了、断言说错」的假故障。
+     *
+     * @param system 上游请求里的 system 字段
+     * @return 所有文本块拼起来的文本
+     */
+    @SuppressWarnings("unchecked")
+    static String flattenSystem(Object system) {
+        if (system == null) return "";
+        if (system instanceof String) return (String) system;
+        StringBuilder sb = new StringBuilder();
+        if (system instanceof org.json.JSONArray) {
+            org.json.JSONArray arr = (org.json.JSONArray) system;
+            for (int i = 0; i < arr.length(); i += 1) {
+                Object item = arr.opt(i);
+                appendBlock(sb, item);
+            }
+            return sb.toString();
+        }
+        if (system instanceof java.util.List) {
+            for (Object item : (java.util.List<Object>) system) appendBlock(sb, item);
+            return sb.toString();
+        }
+        return String.valueOf(system);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void appendBlock(StringBuilder sb, Object item) {
+        if (item == null) return;
+        if (item instanceof JSONObject) {
+            String text = ((JSONObject) item).optString("text", "");
+            if (!text.isEmpty()) sb.append(text);
+            return;
+        }
+        if (item instanceof java.util.Map) {
+            Object text = ((java.util.Map<String, Object>) item).get("text");
+            if (text != null) sb.append(String.valueOf(text));
+        }
+    }
+
     static int pass = 0;
     static int fail = 0;
 
@@ -39,8 +83,16 @@ public class VerifyZcode {
                 + "\"max_tokens\":1024,\"stream\":true,\"temperature\":0.7}";
         JSONObject anth = new JSONObject(ZcodeBridge.toAnthropicRequest(new JSONObject(openai)));
 
-        check("system 提到顶层", "你是助手".equals(anth.optString("system", "")),
-                anth.optString("system", ""));
+        // system 现在是**块数组**（官方四段式 + 调用方片段），而不是一个字符串。
+        //
+        // 为什么必须改成块数组：只有块数组才能挂 `cache_control`，而 ZCode 上游
+        // 同时用这几段做「官方客户端」准入判定与前缀缓存键。旧断言按字符串比较，
+        // 会在换成块数组后误报 —— 所以这里断言的是「调用方那一段在不在」。
+        String systemText = flattenSystem(anth.opt("system"));
+        check("system 提到顶层（且包含调用方那一段）", systemText.contains("你是助手"),
+                systemText.length() > 160 ? systemText.substring(0, 160) + "…" : systemText);
+        check("system 是官方四段式（自述前缀在）",
+                systemText.startsWith("You are ZCode, an interactive coding agent"), "");
         org.json.JSONArray msgs = anth.optJSONArray("messages");
         check("messages 里不再有 system 角色", msgs != null && msgs.length() == 3,
                 msgs == null ? "null" : String.valueOf(msgs.length()));
@@ -48,9 +100,20 @@ public class VerifyZcode {
         check("第一条是 user", first != null && "user".equals(first.optString("role", "")),
                 first == null ? "" : first.optString("role", ""));
         org.json.JSONArray blocks = first == null ? null : first.optJSONArray("content");
-        check("content 是块数组（不是纯字符串）", blocks != null && blocks.length() == 1, "");
-        JSONObject block = blocks == null ? null : blocks.optJSONObject(0);
-        check("块类型是 text 且带 text 字段",
+        // 首条 user 现在会**多一个** `<system-reminder>` 日期块在前（官方客户端的
+        // 请求形状），所以块数从 1 变成 2：日期块 + 用户原文。断言要按新形状来，
+        // 但仍然要确认「用户内容自己那一块」在、且类型正确。
+        check("content 是块数组（不是纯字符串）", blocks != null && blocks.length() == 2,
+                blocks == null ? "null" : String.valueOf(blocks.length()));
+        check("首块是 <system-reminder> 日期块",
+                blocks != null && blocks.length() > 0
+                        && blocks.optJSONObject(0) != null
+                        && blocks.optJSONObject(0).optString("text", "").startsWith("<system-reminder>"),
+                blocks == null || blocks.length() == 0 ? ""
+                        : String.valueOf(blocks.optJSONObject(0)).substring(0, Math.min(60,
+                        String.valueOf(blocks.optJSONObject(0)).length())));
+        JSONObject block = blocks == null || blocks.length() < 2 ? null : blocks.optJSONObject(1);
+        check("用户那一块类型是 text 且带 text 字段",
                 block != null && "text".equals(block.optString("type", ""))
                         && "你好".equals(block.optString("text", "")),
                 block == null ? "" : block.toString());

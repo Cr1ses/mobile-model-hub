@@ -107,8 +107,18 @@ Write-Host "=== 13/14 聚合 / 路由 / 鉴权优化（SSE tool_calls · usage �
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
 Write-Host ""
+Write-Host "=== 14/15 四渠道对齐四个插件（会话键 / ZCode 空响应 / 11140 / max_tokens 上限）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyAlign
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
 Write-Host "=== 14/14 冒烟：真实 socket + 真实网关 + 假上游（流式手感 / keep-alive / 汉字）===" -ForegroundColor Cyan
 & java -cp $OUT Smoke
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
+Write-Host "=== 15/15 传输层加固（CL+TE / 重复 CL / CORS 预检 / 无 CL 的 POST / 头上限 / 204 无长度）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyHttp
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
 Write-Host "=== 11/11 二维码编码器 ===" -ForegroundColor Cyan

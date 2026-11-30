@@ -272,7 +272,15 @@ public final class RiskGuard {
     private long lastSaveAt;
     private volatile String lastReject = "";
 
-    private static RiskGuard shared;
+    /**
+     * 进程级单例。
+     *
+     * <p>`volatile`：`sharedOrNull()` 是**无锁读**，被界面十几个地方与
+     * 签到 / 积分 / 刷新模型调用。非 volatile 时严格说是「不安全发布」
+     * （`loaded` / `cachedConfig` 都非 final），实践中风险很低，
+     * 但一个关键字就能消除。
+     */
+    private static volatile RiskGuard shared;
 
     public RiskGuard(Gateway.Store store) {
         this.store = store;
@@ -964,6 +972,24 @@ public final class RiskGuard {
                 || low.contains("请求频繁");
         if (status == 429 || rateWord) return KIND_RATE_LIMIT;
 
+        // `11140 request illegal`：固定回 403，两支语义相反，必须分开，且**必须排在
+        // configWord 之前** —— 它的文案里就含 "request illegal"，否则会被 11128 那支吞掉。
+        //   · 内容策略支 —— 换账号没用，换提示词才有用 → 归 CONFIG（只记录、不冷却）；
+        //   · 账号级限制支 —— 换账号有效 → 归 RISK（让这个账号真的进冷却、被轮换掉）。
+        // 旧实现没有 11140 分支，于是它掉进下面的 403 → KIND_AUTH：
+        // 界面提示「重新登录」，而账号级限制重登是**无效动作**，内容策略支更是被误导。
+        if (low.contains("11140")) {
+            boolean accountLevel = low.contains("账号")
+                    || low.contains("account")
+                    || low.contains("restrict")
+                    || low.contains("suspend")
+                    || low.contains("banned")
+                    || low.contains("封")
+                    || low.contains("停用")
+                    || low.contains("限制");
+            return accountLevel ? KIND_RISK : KIND_CONFIG;
+        }
+
         boolean configWord = low.contains("11128")
                 || low.contains("11101")
                 || low.contains("unapproved channel")
@@ -1168,15 +1194,40 @@ public final class RiskGuard {
         }
     }
 
+    /**
+     * 把运行时状态落盘（节流 + 强制两种）。
+     *
+     * <h3>为什么写盘要挪到锁外</h3>
+     *
+     * <p>`store.saveRiskStateJson` 最终是 `SharedPreferences.commit()` ——
+     * **同步 fsync**。而 {@link #lock} 是**全局唯一**的：`enter()` / `exit()` /
+     * `keyIndex()` / `status()` / `onUpstream()` 全在它上面。
+     *
+     * <p>于是原来「一次落盘」= 所有渠道的所有请求 + 界面上每个渠道卡片的
+     * 状态刷新全部被阻塞。最坏情况和常见：一个过期凭据的渠道 + 客户端重试循环，
+     * 每次请求都走 {@code KIND_AUTH} 的强制落盘（`persist(true)` 绕过节流），
+     * 用户在防护页与渠道页会看到明显掉帧，其他渠道的请求也被拖慢。
+     *
+     * <p>现在：锁内只做**内存序列化**（微秒级），fsync 放锁外。
+     * 代价是「后写的旧快照可能覆盖先写的新快照」（同一 5 秒窗口内并发时），
+     * 但落盘内容都是「稍旧但自洽」的状态，且风控语义只会更保守
+     * （冷却时间偏长一点，不会偏短），可接受。
+     */
     private void persist(boolean force) {
+        String json;
         synchronized (lock) {
             long now = now();
             if (!force && now - lastSaveAt < SAVE_THROTTLE_MS) return;
             lastSaveAt = now;
             try {
-                store.saveRiskStateJson(serializeLocked());
-            } catch (Exception ignored) {
+                json = serializeLocked();
+            } catch (Exception e) {
+                return;
             }
+        }
+        try {
+            store.saveRiskStateJson(json);
+        } catch (Exception ignored) {
         }
     }
 

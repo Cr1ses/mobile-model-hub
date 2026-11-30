@@ -127,30 +127,38 @@ public class Config implements Gateway.Store {
         }
         try {
             for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                Channel c = Channel.fromJson(o);
-                // 迁移：早期版本在取不到真实昵称时把「渠道显示名」当昵称存了下来，
-                // 于是界面显示成「Qoder（中国版） · Qoder（中国版）」，看着像重复渲染。
-                // 这里在读入时清掉这类无信息量的昵称（不改写存储，只影响内存表现）。
-                if (c.nickname.equals(c.name) || c.nickname.equals(c.loginType)) {
-                    c.nickname = "";
-                }
-                // ⚠ deviceMid 的落盘：Channel.fromJson 会给老渠道补一个设备号，
-                // 但那只是**内存里**的值。如果这个值不回写，下次 channels()
-                // 又读原始 JSON、又补一个**新**的随机 UUID —— 于是每次读取都换设备。
-                // 后果正是上游说的 `3012 unusual activity`：同一个令牌、
-                // 每个请求都来自一台陌生设备。
-                //
-                // 只在该字段原本缺失时才写回，避免每次读渠道都触发一次磁盘写。
-                if (!c.deviceMid.isEmpty() && !c.deviceMid.equals(o.optString("deviceMid", ""))) {
-                    try {
+                // ⚠ try/catch 必须在**循环体**里，不能包整个 for。
+                //   原来它在 for 外面：任一条渠道的数据畸形（`Channel.fromJson`
+                //   会调 `LoginProviders.chatBaseFor` / `ZcodeIdentity.newUuidV4`
+                //   等），异常就会中断整个循环 —— **后面的渠道全部丢失**，
+                //   而这份残缺清单会被缓存到下一次写入为止。用户看到的是
+                //   「渠道列表里少了几个」，点刷新也没用。
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Channel c = Channel.fromJson(o);
+                    // 迁移：早期版本在取不到真实昵称时把「渠道显示名」当昵称存了下来，
+                    // 于是界面显示成「Qoder（中国版） · Qoder（中国版）」，看着像重复渲染。
+                    // 这里在读入时清掉这类无信息量的昵称（不改写存储，只影响内存表现）。
+                    if (c.nickname.equals(c.name) || c.nickname.equals(c.loginType)) {
+                        c.nickname = "";
+                    }
+                    // ⚠ deviceMid 的落盘：Channel.fromJson 会给老渠道补一个设备号，
+                    // 但那只是**内存里**的值。如果这个值不回写，下次 channels()
+                    // 又读原始 JSON、又补一个**新**的随机 UUID —— 于是每次读取都换设备。
+                    // 后果正是上游说的 `3012 unusual activity`：同一个令牌、
+                    // 每个请求都来自一台陌生设备。
+                    //
+                    // 只在该字段原本缺失时才写回，避免每次读渠道都触发一次磁盘写。
+                    if (!c.deviceMid.isEmpty() && !c.deviceMid.equals(o.optString("deviceMid", ""))) {
                         o.put("deviceMid", c.deviceMid);
                         migrated = true;
-                    } catch (Exception ignored) {
                     }
+                    out.add(c);
+                } catch (Exception one) {
+                    // 单条坏数据只丢这一条，其余照常加载 —— 一个渠道配错了
+                    // 不该让整份渠道清单消失。
                 }
-                out.add(c);
             }
         } catch (Exception ignored) {
         }
@@ -161,12 +169,20 @@ public class Config implements Gateway.Store {
         //   而我们正处在「构建缓存」的过程中 —— 让它失效只会导致下一次读再次
         //   全量解析（迁移是幂等的，第二次不会再到这个分支，但白跑一遍解析）。
         if (migrated) {
-            prefs.edit().putString(KEY_CHANNELS, arr.toString()).commit();
+            // ⚠ 写回前先确认「期间没人写过」。`raw` 是本次解析的输入，
+            //   若存储里的值已经变了，说明有人刚保存过（用户勾选 / 网关续期落盘）——
+            //   我们这份 arr 是旧快照，整份覆盖回去会**静默回退用户的修改**。
+            //
+            //   放弃写回是安全的：任何 saveChannels 序列化的都是 Channel 活对象，
+            //   而 deviceMid 就设在这些对象上，所以「别人写的那份」已经含迁移结果。
+            String now = prefs.getString(KEY_CHANNELS, "");
+            if (now != null && now.equals(raw)) {
+                prefs.edit().putString(KEY_CHANNELS, arr.toString()).commit();
+            }
         }
         return out;
     }
 
-    /** 保存全部渠道。 */
     /**
      * 保存渠道清单。
      *
@@ -177,7 +193,7 @@ public class Config implements Gateway.Store {
      *
      * <p>代价是主线程上有一次磁盘写（几 KB），相对丢配置可接受。
      */
-    public void saveChannels(List<Channel> channels) {
+    public synchronized void saveChannels(List<Channel> channels) {
         JSONArray arr = new JSONArray();
         for (Channel c : channels) arr.put(c.toJson());
         prefs.edit().putString(KEY_CHANNELS, arr.toString()).commit();
@@ -186,14 +202,54 @@ public class Config implements Gateway.Store {
     }
 
     /**
+     * 原子地「重新取当前对象 → 就地改 → 写回」。
+     *
+     * <h3>为什么必须有它</h3>
+     *
+     * <p>{@link ChannelCache} 改成返回**同一批活对象**之后，「对象身份」这件事就变了：
+     * 界面拿到的 Channel 是历史快照，而网关线程可能已经用 {@code upsertChannel}
+     * 把同一个 id 换成了**新对象**（token 续期、自动补 uid、模型目录刷新）。
+     * 如果界面拿着旧对象整体 upsert，就会把那些更新的字段（新 token / 新 uid /
+     * 新模型清单）一起覆盖回旧值 —— 用户只是勾了一个开关，却突然被要求「重新登录」。
+     *
+     * <p>这个入口保证：改动永远作用在**当前**对象上，且读-改-写整体串行。
+     *
+     * @param id      渠道 id
+     * @param updater 就地修改回调（入参一定是最新的那个 Channel 实例）
+     * @return 是否找到了该渠道
+     */
+    public boolean updateChannel(String id, ChannelUpdater updater) {
+        if (id == null || id.isEmpty() || updater == null) return false;
+        synchronized (this) {
+            List<Channel> list = new ArrayList<>(channels());
+            for (Channel cur : list) {
+                if (!id.equals(cur.id)) continue;
+                updater.apply(cur);
+                saveChannels(list);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /** {@link #updateChannel} 的回调。 */
+    public interface ChannelUpdater {
+        void apply(Channel current);
+    }
+
+    /**
      * 新增或更新一个渠道（按 id 匹配）。
      *
-     * <p>⚠ 必须真的按 id 替换，而不是「拿整份清单改完再整体写回」：
-     * 后者会在「网关线程补 uid」与「界面改模型开关」并发时互相覆盖。
-     * 这里先把缓存快照的**当前内容**读出来（命中缓存，不解析 JSON），
-     * 只替换目标那一条。
+     * <p>⚠ 这里是「读整份清单 → 改 → 写回」，**必须串行**：网关线程补 uid /
+     * 续期落盘与界面改模型开关是两条并行路径，不加锁时两者各自基于同一快照，
+     * 后写者会整体覆盖前者（典型现象：续期成功了但没落盘 → 下一次请求仍用旧
+     * token → 好好的账号突然 401；或「勾了模型又弹回去」）。
+     *
+     * <p>⚠ 锁顺序：{@code Config 对象锁 → ChannelCache.buildLock → prefs 内部锁}。
+     * 持有本锁时**不得**调用 RiskGuard 的同步方法（那把锁独立持有 prefs，
+     * 混用会引入 ABBA）。目前没有任何路径这么做。
      */
-    public void upsertChannel(Channel next) {
+    public synchronized void upsertChannel(Channel next) {
         if (next == null || next.id == null || next.id.isEmpty()) return;
         List<Channel> list = new ArrayList<>(channels());
         boolean replaced = false;
@@ -209,7 +265,7 @@ public class Config implements Gateway.Store {
     }
 
     /** 删除一个渠道。 */
-    public void removeChannel(String id) {
+    public synchronized void removeChannel(String id) {
         List<Channel> list = channels();
         List<Channel> kept = new ArrayList<>();
         for (Channel c : list) {

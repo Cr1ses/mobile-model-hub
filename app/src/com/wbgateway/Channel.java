@@ -38,18 +38,18 @@ public class Channel {
     /** KIND_PROXY / KIND_LOGIN。 */
     public String kind = KIND_PROXY;
     /** 上游基址，如 https://api.deepseek.com/v1（末尾不带斜杠）。 */
-    public String baseUrl = "";
+    public volatile String baseUrl = "";
     /** 上游 API Key 池；代理型用。 */
-    public List<String> apiKeys = new ArrayList<>();
+    public volatile List<String> apiKeys = new ArrayList<>();
     /** 是否启用。 */
-    public boolean enabled = true;
+    public volatile boolean enabled = true;
     /**
      * 手动指定的模型清单（逗号分隔）。
      * 上游 /models 拉不到时用它兜底（例如某些网关不实现该端点）。
      */
-    public List<String> manualModels = new ArrayList<>();
+    public volatile List<String> manualModels = new ArrayList<>();
     /** 上次从上游拉到的模型清单（缓存）。 */
-    public List<String> cachedModels = new ArrayList<>();
+    public volatile List<String> cachedModels = new ArrayList<>();
     /**
      * 上游下发的模型规格（模型 id → 展示名/上下文/输出/图片/推理档位）。
      *
@@ -63,9 +63,9 @@ public class Channel {
      */
     public java.util.Map<String, ModelSpec> modelSpecs = new java.util.LinkedHashMap<>();
     /** 缓存时间戳（毫秒）。 */
-    public long modelsUpdatedAt = 0L;
+    public volatile long modelsUpdatedAt = 0L;
     /** 上次错误信息（仅展示用）。 */
-    public String lastError = "";
+    public volatile String lastError = "";
 
     /**
      * 用户拖拽排出来的名次：**1 起**，{@link ChannelOrder#UNSET}(0) = 没排过。
@@ -109,15 +109,15 @@ public class Channel {
     /** 登录渠道的类型标识：workbuddy / workbuddy-cn / qoder / qodercn / zcode / raccoon。 */
     public String loginType = "";
     /** access token（登录后写入）。 */
-    public String accessToken = "";
+    public volatile String accessToken = "";
     /** refresh token。 */
     public String refreshToken = "";
     /** token 过期时间（毫秒时间戳，0 表示未知）。 */
-    public long expiresAt = 0L;
+    public volatile long expiresAt = 0L;
     /** 凭据归属站点（如 www.workbuddy.ai）。 */
     public String domain = "";
     /** 账号昵称（登录后从 token 或账号接口读出）。 */
-    public String nickname = "";
+    public volatile String nickname = "";
     /** 企业/租户 id（部分上游要用）。 */
     public String enterpriseId = "";
     /** 扫码登录过程中的 state（仅登录期间用，不持久化）。 */
@@ -136,11 +136,11 @@ public class Channel {
      * {@code cosy-user} 头也用它；缺了就签不出能被网关接受的请求
      * （表现为 403 Signature invalid）。
      */
-    public String uid = "";
+    public volatile String uid = "";
     /** refresh_token 自身的过期时间（毫秒时间戳，0 表示未知）。 */
     public long refreshExpiresAt = 0L;
     /** ZCode 的 zcode JWT（与业务 access_token 分开存）。 */
-    public String zcodeJwt = "";
+    public volatile String zcodeJwt = "";
     /**
      * ZCode 的稳定设备标识（`X-Device-Mid`）。
      *
@@ -153,7 +153,7 @@ public class Channel {
      * （见 {@link #fromJson}）：换 id 会让上游认为换了设备，所以只在
      * 缺失时生成一次，之后永远复用。
      */
-    public String deviceMid = "";
+    public volatile String deviceMid = "";
     /** Raccoon 的组织标识（个人账号为空串，但客户端总是发这个头）。 */
     public String officeIdentity = "";
     /**
@@ -166,9 +166,9 @@ public class Channel {
      * <p>用固定值也有代价：会话长期不换，上游侧的上下文缓存会一直增长。
      * 所以每 {@link #SESSION_ROTATE_MS} 换一次（2 小时，与临时凭据同时长）。
      */
-    public String sessionId = "";
+    public volatile String sessionId = "";
     /** sessionId 的生成时间（毫秒），用于定期轮换。 */
-    public long sessionAt = 0L;
+    public volatile long sessionAt = 0L;
 
     // —— 反封号：单渠道覆盖 ——
     /**
@@ -241,64 +241,95 @@ public class Channel {
      *
      * <h3>失效</h3>
      *
-     * <p>索引以「模型清单签名」为版本（{@link #modelIndexSignature()}）：
-     * 清单或规格一变签名就变，下一次查询自动重建。缓存对象本身可由
+     * <p>索引以「模型清单内容指纹」为版本（{@link #modelIndexSignature()}）：
+     * 清单或规格一变指纹就变，下一次查询自动重建。缓存对象本身可由
      * {@link ChannelCache} 长期持有，不需要额外的失效回调。
      *
      * <p>语义与原实现保持一致：精确 id 由调用方先判；索引覆盖
      * 展示名精确 / 大小写不敏感。别名冲突时**内部 id 优先**
      * （先写入者赢），这与「精确 id 最可信」的直觉一致。
      */
-    private ModelIndex modelIndex;
+    private volatile ModelIndex modelIndex;
 
     /** 索引与其签名打包成不可变对象，避免两个字段分开更新造成「新表配旧签名」。 */
     private static final class ModelIndex {
-        final String sig;
+        final int sig;
         /** 小写别名 → 内部 id。 */
         final java.util.Map<String, String> aliases;
         /** 内部 id 的**原样**集合（用于「精确命中内部 id」的 O(1) 判定）。 */
         final java.util.Set<String> exactIds;
+        /** 去重后的全部内部 id（`allModels()` 的快照，路由/列表复用）。 */
+        final List<String> all;
+        /** 内部 id → 展示名（建索引时顺手算好，`/v1/models` 直接用）。 */
+        final java.util.Map<String, String> displayNames;
 
-        ModelIndex(String sig, java.util.Map<String, String> aliases, java.util.Set<String> exactIds) {
+        ModelIndex(int sig, java.util.Map<String, String> aliases, java.util.Set<String> exactIds,
+                   List<String> all, java.util.Map<String, String> displayNames) {
             this.sig = sig;
             this.aliases = aliases;
             this.exactIds = exactIds;
+            this.all = all;
+            this.displayNames = displayNames;
         }
     }
 
     /**
-     * 模型清单的「版本签名」：任何影响别名的输入变化都会让它变。
+     * 模型清单的「版本指纹」：任何影响别名的输入变化都会让它变。
      *
-     * <p>不做深比较（那和扫描一样贵），只拼几个廉价的不变量：
-     * 缓存条数、手动条数、规格条数、禁用条数，以及上一次刷新时间戳。
-     * 任何一个变了就重建 —— 覆盖了项目内所有会改变别名的写路径
-     * （刷新模型、勾选开关、手动加模型、规格回写）。
+     * <h3>为什么不能用「条数」拼签名</h3>
+     *
+     * <p>原来是 {@code cachedModels.size() + "/" + manualModels.size() + ...}。
+     * 只要用户做的是**等量替换**（把代理渠道的模型清单从 `a,b` 改成 `a,c`），
+     * 所有 size 都不变、`modelsUpdatedAt` 在 `saveProxy` 这条路径上也不更新 ——
+     * 指纹完全相同，索引就永远不重建。后果是三条能同时被用户看到的怪现象：
+     * <ol>
+     *   <li>新模型（`c`）在 `/v1/models` 里列着，但按名字调用报「模型不存在」；</li>
+     *   <li>已删除的旧模型（`b`）仍能被解析并转发到上游 → 上游报错；</li>
+     *   <li>只能靠重启 App 恢复。</li>
+     * </ol>
+     *
+     * <p>所以这里改成**内容哈希**：{@code modelEpoch} 计数器虽然更便宜，
+     * 但要记住每一个写入点（刷新目录、勾选开关、手动加模型、规格回写、
+     * 登录完成回写…），漏一个就会复发；内容哈希是「不可能漏」的。
+     * 代价是每次查询多一次 O(n) 扫描（n≈84，String.hashCode 有缓存），
+     * 比原来 5 段字符串拼接的 4~5 次分配更便宜。
      */
-    private String modelIndexSignature() {
-        return cachedModels.size() + "/" + manualModels.size() + "/"
-                + modelSpecs.size() + "/" + disabledModels.size() + "/" + modelsUpdatedAt;
+    private int modelIndexSignature() {
+        int h = 17;
+        for (String m : cachedModels) h = h * 31 + (m == null ? 0 : m.hashCode());
+        h = h * 31 + cachedModels.size();
+        for (String m : manualModels) h = h * 31 + (m == null ? 0 : m.hashCode());
+        h = h * 31 + manualModels.size();
+        h = h * 31 + modelSpecs.size();
+        h = h * 31 + (int) (modelsUpdatedAt ^ (modelsUpdatedAt >>> 32));
+        // ⚠ 刻意**不**混入 disabledModels.size()：aliasIndex() 从头到尾都不读
+        //   它，混进来只会让「勾一个模型」白白触发一次全量重建。
+        return h;
     }
 
-    /** 小写别名索引（必要时重建）。字段非 volatile：竞态下最坏只是多建一次。 */
+    /** 小写别名索引（必要时重建）。字段是 volatile：重建后对其他线程立即可见。 */
     private ModelIndex aliasIndex() {
-        String sig = modelIndexSignature();
+        int sig = modelIndexSignature();
         ModelIndex cur = modelIndex;
-        if (cur != null && sig.equals(cur.sig)) return cur;
+        if (cur != null && sig == cur.sig) return cur;
 
         java.util.Map<String, String> built = new java.util.HashMap<>();
         java.util.Set<String> exact = new java.util.HashSet<>();
+        java.util.Map<String, String> disp = new java.util.HashMap<>();
         List<String> all = allModels();
         // 先落内部 id：保证「id 命中」优先于「展示名命中」
         for (String id : all) {
             exact.add(id);
             putAlias(built, id, id);
+            disp.put(id, computeDisplayName(id));
         }
         for (String id : all) {
-            putAlias(built, displayNameOf(id), id);
+            putAlias(built, disp.get(id), id);
             ModelSpec spec = modelSpecs.get(id);
             if (spec != null) putAlias(built, spec.name, id);
         }
-        ModelIndex next = new ModelIndex(sig, built, exact);
+        ModelIndex next = new ModelIndex(sig, built, exact,
+                java.util.Collections.unmodifiableList(all), disp);
         modelIndex = next;
         return next;
     }
@@ -374,6 +405,26 @@ public class Channel {
      * <p>为什么不能用内部 key：`qodercn:qmodel` 对用户毫无意义，
      * 而它真实是 `Qwen3.7-Plus`。客户端模型选择器里应该照真实名显示。
      *
+     * <p>命中索引时 O(1)（索引重建时已经把每个 id 的展示名算好并存下来了），
+     * 未命中/索引未建时回退到 {@link #computeDisplayName}。
+     *
+     * <p>⚠ 回退方法必须是**独立的私有方法**：如果这里直接调 {@code aliasIndex()}
+     *   而索引构建又调 {@code displayNameOf}，就会无限递归。
+     */
+    public String displayNameOf(String modelId) {
+        if (modelId == null || modelId.isEmpty()) return "";
+        ModelIndex idx = modelIndex;
+        // 只有「指纹仍然匹配」才敢用索引里的缓存值，否则说明清单已经变了
+        if (idx != null && idx.sig == modelIndexSignature()) {
+            String cached = idx.displayNames.get(modelId);
+            if (cached != null && !cached.isEmpty()) return cached;
+        }
+        return computeDisplayName(modelId);
+    }
+
+    /**
+     * 真实计算的展示名（**不查索引**，避免与 {@link #aliasIndex()} 相互递归）。
+     *
      * <p>回退顺序：
      * <ol>
      *   <li>上游/内置规格表里的 `name`（最准）；</li>
@@ -381,8 +432,7 @@ public class Channel {
      *   <li>都没有就退回 id 本身（不编造）。</li>
      * </ol>
      */
-    public String displayNameOf(String modelId) {
-        if (modelId == null || modelId.isEmpty()) return "";
+    private String computeDisplayName(String modelId) {
         ModelSpec spec = modelSpecs.get(modelId);
         if (spec != null && spec.name != null && !spec.name.isEmpty()) return spec.name;
         ModelMeta.Info info = ModelMeta.lookup(modelId);
@@ -395,9 +445,13 @@ public class Channel {
      *
      * <p>用 HashSet 做禁用判定：原来是 `disabledModels.contains()` 逐条线性查，
      * 而本方法同样在 `/v1/models` 与模型计数里被反复调用。
+     *
+     * <p>没有禁用项时直接返回索引里那份**不可变快照**，不再每次新建列表 ——
+     * `/v1/models` 每轮询一次就会为每个渠道分配一次。
      */
     public List<String> effectiveModels() {
-        List<String> all = allModels();
+        ModelIndex idx = aliasIndex();
+        List<String> all = idx.sig == modelIndexSignature() ? idx.all : allModels();
         if (disabledModels.isEmpty()) return all;
         java.util.Set<String> off = new java.util.HashSet<>(disabledModels);
         List<String> out = new ArrayList<>(all.size());

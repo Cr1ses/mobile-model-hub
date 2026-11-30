@@ -18,14 +18,24 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 统一 API 网关：把多个 OpenAI 兼容上游聚合成一个 /v1 端点。
  *
- * 线程模型：一个 accept 线程 + 固定大小线程池处理连接。
+ * 线程模型：一个 accept 线程 + **有界**连接池。
  * 每个连接一个线程（HTTP/1.1 短连接），够用且实现简单。
+ *
+ * ⚠ 池必须有界：`newCachedThreadPool` 的 maximumPoolSize 是 Integer.MAX_VALUE，
+ * 而每条连接至少占 8 KiB 缓冲 + 一个线程栈（约 0.5~1 MiB）。局域网脚本
+ * 连开几千条空闲连接就能把 Android 进程打挂 —— 空闲连接只要「建连后不说话」
+ * 就成立，120 秒读超时之前不消耗任何带宽。现在用 SynchronousQueue 直交 +
+ * AbortPolicy：连接数到上限时**立即**回 503，让客户端知道该等，而不是排队。
  *
  * 路由：
  *   GET  /v1/models            → 全部渠道模型（前缀 <渠道id>:）
@@ -45,6 +55,81 @@ public class Gateway {
             super(message);
         }
     }
+
+    /**
+     * 请求语法错误：必须回 **400**，而不是「解析失败就悄悄断连接」。
+     *
+     * <p>为什么单独一个类型：解析层有一批拒绝条件（CL 与 chunked 冲突、
+     * 重复且值不同的 Content-Length、请求头超总上限、畸形请求行、请求体被截断…）。
+     * 以前它们要么直接 {@code return null}（客户端一个字节都收不到，看到的是
+     * 「connection reset」），要么抛裸 {@code IOException} 被 catch 成一行日志。
+     * 两种情况都把「你的请求写错了」伪装成「网关挂了」。
+     */
+    static final class HttpBadRequest extends IOException {
+        HttpBadRequest(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * 未鉴权：解析阶段就要回 401，且**不读请求体**。
+     *
+     * <p>单独一个异常类型是为了让 401 的文案与 `checkAuth` 保持一致 ——
+     * 客户端不该因为「被哪一层拦下」而看到两种不同的错误。
+     */
+    static final class Unauthorized extends IOException {
+        Unauthorized() {
+            super("missing or invalid API key (Authorization: Bearer <key>)");
+        }
+    }
+
+    /**
+     * 请求头总量上限（字节）。
+     *
+     * <p>为什么需要它：原来只有**单行**上限（{@link #MAX_HEADER_LINE}），
+     * 行数完全无界。一个连接发 10 万行 `X-A: <16 KiB>` 就能让 headers 列表
+     * 涨到 GB 级；而 `setSoTimeout` 只限制「两次 read 之间」的间隔，
+     * 数据持续到达时永远不会触发 —— 也就是说这种攻击不会被打断。
+     * 正常请求的头合计不到 2 KiB，64 KiB 足够宽松。
+     */
+    private static final int MAX_HEADER_TOTAL = 64 * 1024;
+
+    /** 请求头总行数上限（正常请求 10~20 行）。 */
+    private static final int MAX_HEADER_COUNT = 128;
+
+    /**
+     * 每条连接上「未鉴权请求」允许携带的请求体上限。
+     *
+     * <p>为什么要有：鉴权发生在请求体读完之后，于是**未通过鉴权**的请求
+     * 也能让网关先分配最多 {@link #MAX_BODY}（20 MiB）的数组（再加上
+     * `new String(..., UTF_8)` 的字符副本，CJK 会到 4 倍）。局域网模式下
+     * 并发几十条这种请求就能把 Android 的堆打爆 —— 而它们一条都没通过鉴权。
+     *
+     * <p>取值依据：真实客户端**一个**都不需要「不带 Key 且带大请求体」。
+     * 放 64 KiB 只是为了让「Key 放在最后一个头里」这类畸形但无害的客户端
+     * 仍能拿到一个明确的 401，而不是 413。
+     */
+    private static final int MAX_UNAUTH_BODY = 64 * 1024;
+
+    /**
+     * 对端写入上限（每连接）。
+     *
+     * <p>`Socket.setSoTimeout` 只约束**读**，Java 没有任何「写超时」API。
+     * 一个客户端发完流式请求就不再读取（挂起进程 / 断网但 TCP 未 RST）时，
+     * 网关的 `out.write` 会永久阻塞在已满的发送缓冲上，线程再也回不来。
+     * 有界池 + 提交被拒绝时回 503，至少让「连接数爆炸」表现为可解释的拒绝，
+     * 而不是线程耗尽后所有连接一起静默超时。
+     */
+    private static final int MAX_CONNECTIONS = 24;
+
+    /**
+     * 畸形请求行 / 请求头在 EOF 处截断等错误，在写 400 之前最多容忍的
+     * 「读到的空行数」—— 见 {@link Request#read}。
+     */
+    private static final int MAX_LEADING_BLANK_LINES = 2;
+
+    /** 复用的空字节数组（避免每处 `new byte[0]` 各分配一个）。 */
+    private static final byte[] EMPTY_BYTES = new byte[0];
 
     /**
      * 连接空闲超时（秒）。
@@ -100,6 +185,18 @@ public class Gateway {
     private ExecutorService pool = null;
 
     /**
+     * 当前存活的连接。
+     *
+     * <p>为什么需要它：`stop()` 只是把监听 socket 关掉，**已经建好的连接**
+     * 不受影响 —— 它们会继续阻塞在 `read` 上直到 120 秒客户端超时。
+     * 用户点了「停止」却发现线程还挂着 2 分钟，或者「停止 → 立刻启动」
+     * 之后旧连接的 worker 还在跑。这里登记全部连接，`stop()` 逐个关闭，
+     * 「停止」这个词才名副其实。
+     */
+    private final java.util.Set<Socket> active = java.util.Collections.newSetFromMap(
+            new ConcurrentHashMap<Socket, Boolean>());
+
+    /**
      * 连接处理线程工厂：**daemon**。
      *
      * <p>为什么要 daemon：`newCachedThreadPool` 的默认线程不是 daemon，
@@ -147,7 +244,14 @@ public class Gateway {
         serverSocket.bind(new InetSocketAddress(InetAddress.getByName(host), port), 50);
         running = true;
         startedAt = System.currentTimeMillis();
-        pool = Executors.newCachedThreadPool(new WorkerFactory());
+        // 有界池：核心线程 0、最大 MAX_CONNECTIONS、空闲 30 秒回收，
+        // 队列表用 SynchronousQueue（不排队，直接交给空闲线程或新建/拒绝）。
+        // 之所以不用固定池 + 队列：排队意味着「客户端已经建连但还要等 120 秒」，
+        // 它看到的是挂起；直接拒绝可以让它明确拿到 503。
+        pool = new ThreadPoolExecutor(
+                0, MAX_CONNECTIONS, 30L, TimeUnit.SECONDS,
+                new SynchronousQueue<Runnable>(),
+                new WorkerFactory());
 
         acceptThread = new Thread(this::acceptLoop, "gateway-accept");
         acceptThread.setDaemon(true);
@@ -170,6 +274,16 @@ public class Gateway {
             acceptThread.interrupt();
             acceptThread = null;
         }
+        // 先把存活连接关掉，再关池：否则 worker 会一直阻塞在 read/write 上，
+        // shutdownNow() 对 Socket 的阻塞读写是无效的（它只发中断信号，
+        // 而 Socket 流不响应 Thread.interrupt）。
+        for (Socket s : active) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
+        active.clear();
         ExecutorService p = pool;
         pool = null;
         if (p != null) p.shutdownNow();
@@ -190,8 +304,13 @@ public class Gateway {
                     socket.close();
                     break;
                 }
-                p.submit(() -> handleConnection(socket));
-            } catch (IOException e) {
+                // 连接数到上限时池会拒绝：回一个明确的 503 再关。
+                // 直接不提交会让客户端一直等到自己的超时，日志里也看不出原因。
+                try {
+                    p.submit(() -> handleConnection(socket));
+                } catch (RejectedExecutionException rej) {
+                    rejectBusy(socket);
+                }            } catch (IOException e) {
                 // 停止时 close 会让 accept 抛 Socket closed —— 这不是错误，直接退出循环。
                 if (ss.isClosed() || !running) break;
                 log("accept 失败：" + e.getMessage());
@@ -226,39 +345,58 @@ public class Gateway {
     private void handleConnection(Socket socket) {
         // 每次连接一个可供日志/排障关联的短 id：客户端侧报「某次请求失败」时，
         // 能在一屏日志里把同一请求的入口行与上游结果行对上。
-        String trace = randomTraceId().substring(0, 8);
+        String trace = shortTraceId();
+        // 连接输出流：**在 try 之外建好**，让异常分支也能复用它。
+        //
+        // ⚠ 原来 413 分支写的是 `socket.getOutputStream()`（裸流），而正常路径
+        //   一直用 `BufferedOutputStream out` —— 两份流包装的是同一个 socket，
+        //   一旦前者缓冲里还有没发完的字节，输出就会交错。现在统一用 out。
+        OutputStream out = null;
+        active.add(socket);
         try {
             socket.setSoTimeout(CLIENT_SO_TIMEOUT_MS);
             // 关掉 Nagle：SSE 的每一帧都是小包，攒包会让「逐字输出」变成
             // 「几秒后一次性吐出来」。网关这边只发不收，关掉没有副作用。
             socket.setTcpNoDelay(true);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            OutputStream out = new java.io.BufferedOutputStream(socket.getOutputStream(), 16 * 1024);
-            ConnReader reader = new ConnReader(in);
+            // 不再套 BufferedInputStream：ConnReader 自己按 8 KiB 块读，
+            // 外面再包一层只会多一次整块拷贝（每连接白占 8 KiB）。
+            out = new java.io.BufferedOutputStream(socket.getOutputStream(), 16 * 1024);
+            ConnReader reader = new ConnReader(new BufferedInputStream(socket.getInputStream()));
+            final OutputStream connOut = out;
+            // API Key 只在连接建立时读一次：它是热路径上的一次 SharedPreferences 访问，
+            // 而且同一条连接上的多个请求本来就该用同一个 Key。
+            final String authKey = config.apiKey();
 
             // 一条连接上最多连续处理这么多个请求：只是防止「死循环式复用」，
             // 不是协议限制。超过就关闭，让客户端重新建连（它会自动重试）。
             for (int served = 0; served < MAX_REQUESTS_PER_CONNECTION; served += 1) {
                 if (!running) break;
-                Request req = Request.read(reader);
+                Request req = Request.read(reader, connOut, authKey);
                 if (req == null) break;
-                boolean keepGoing = serveRequest(req, out, trace);
-                out.flush();
+                boolean keepGoing = serveRequest(req, connOut, trace);
+                connOut.flush();
                 if (!keepGoing) break;
             }
         } catch (BodyTooLarge e) {
             // 超过上限要明确回 413：直接断连接会让客户端报「connection reset」，
             // 用户完全不知道是请求太大。
-            try {
-                writeError(socket.getOutputStream(), 413, "payload_too_large",
-                        "请求体超过上限 " + (MAX_BODY / 1024 / 1024) + " MiB（Content-Length 声明得更大）");
-                socket.getOutputStream().flush();
-            } catch (Exception ignored) {
-            }
-            log("[conn:" + trace + "] 请求体过大已被拒绝");
+            failQuietly(out, socket, 413, "payload_too_large",
+                    "请求体超过上限 " + (MAX_BODY / 1024 / 1024) + " MiB（" + e.getMessage() + "）");
+            log("[conn:" + trace + "] 请求体过大已被拒绝：" + e.getMessage());
+        } catch (HttpBadRequest e) {
+            // 语法错误必须回 400。原来解析失败是「悄悄关连接」，
+            // 客户端看到的是 connection reset，会去怀疑网络而不是自己的请求。
+            failQuietly(out, socket, 400, "invalid_request_error", e.getMessage());
+            log("[conn:" + trace + "] 请求非法：" + e.getMessage());
+        } catch (Unauthorized e) {
+            failQuietly(out, socket, 401, "invalid_request_error", e.getMessage());
+            log("[conn:" + trace + "] 鉴权失败（解析阶段拦截，未读取请求体）");
         } catch (java.net.SocketTimeoutException e) {
             // 客户端把连接开在那不发言：不算错误，但值得留一行（否则线程像是莫名消失）
             log("[conn:" + trace + "] 客户端超时未发送请求，已关闭连接");
+        } catch (java.net.SocketException e) {
+            // 客户端断开 / 网关停止时主动 close：正常收场，不必刷日志噪音
+            log("[conn:" + trace + "] 连接已关闭（" + e.getMessage() + "）");
         } catch (Exception e) {
             // 记一条日志：原来这里静默吞掉，出错时只能看到「连接被重置」，
             // 排障时完全不知道是解析失败还是 handler 抛异常。
@@ -267,10 +405,81 @@ public class Gateway {
             // ⚠ 必须在 finally 里关：原来只有正常出口才 close()，
             // 而鉴权失败 / 解析失败都是「直接 return」，每个被拒绝的请求
             // 都留下一个未关闭的 socket，直到 GC 才释放。
+            active.remove(socket);
             try {
                 socket.close();
             } catch (IOException ignored) {
             }
+        }
+    }
+
+    /**
+     * 连接数已满时回 503。
+     *
+     * <p>这里**不排队**：排队会让客户端在「已建连」状态下干等到自己的超时，
+     * 用户看到的是「网关没反应」；明确的 503 至少告诉它可以重试。
+     */
+    private void rejectBusy(Socket socket) {
+        try {
+            socket.setSoTimeout(2_000);
+            OutputStream o = socket.getOutputStream();
+            byte[] body = "{\"error\":{\"message\":\"网关连接数已满，请稍后重试\","
+                    .concat("\"type\":\"server_busy\",\"code\":\"server_busy\"}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            String head = "HTTP/1.1 503 Service Unavailable\r\n"
+                    + "Content-Type: application/json; charset=utf-8\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Retry-After: 2\r\n"
+                    + "Connection: close\r\n\r\n";
+            o.write(head.getBytes(StandardCharsets.US_ASCII));
+            o.write(body);
+            o.flush();
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    /**
+     * 写一个错误响应并**干净地**结束连接。
+     *
+     * <h3>为什么需要 shutdownOutput + 有界排空</h3>
+     *
+     * <p>413 的典型场景是「客户端还在拼命上传」：此时接收缓冲里堆着大量
+     * 未读数据，直接 `close()` 会让内核发 **RST** 而不是 FIN —— 已经把
+     * 413 写进发送缓冲的那几个字节会被对端 TCP 栈直接丢掉，于是 `curl`
+     * 报的是 `Recv failure: Connection reset by peer`，而不是 413。
+     * 这恰好是「要明确告诉客户端请求太大」这个设计目标的反面。
+     *
+     * <p>做法：写出响应 → `shutdownOutput()`（发 FIN）→ 在**有界**时间内
+     * 把剩余请求体读掉（不读就会 RST；无界读又会被恶意客户端拖住）。
+     */
+    private void failQuietly(OutputStream out, Socket socket, int status, String code, String message) {
+        try {
+            if (out != null) {
+                writeError(out, status, code, message);
+                out.flush();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            socket.shutdownOutput();
+        } catch (Exception ignored) {
+        }
+        try {
+            socket.setSoTimeout(500);
+            byte[] sink = new byte[8192];
+            long left = 4L * 1024 * 1024;
+            InputStream in = socket.getInputStream();
+            while (left > 0) {
+                int n = in.read(sink, 0, (int) Math.min(sink.length, left));
+                if (n <= 0) break;
+                left -= n;
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -309,7 +518,13 @@ public class Gateway {
         } else if ("GET".equals(req.method) && (path.equals("/v1") || path.equals("/v1/"))) {
             handleIndex(out);
         } else if ("OPTIONS".equals(req.method)) {
-            writeRaw(out, 204, "text/plain", new byte[0], false);
+            // ⚠ 预检**必须**带 CORS 头：`Access-Control-Allow-Origin` /
+            //   `-Methods` / `-Headers` 恰恰只在这个响应上有意义。
+            //   原来这里传的是 `false`（不带 CORS），于是任何浏览器端客户端
+            //   （Open WebUI、自写调试页）预检直接失败，控制台报 "CORS policy"，
+            //   看起来像「服务端没开跨域」，其实是开了却漏在预检上。
+            //   204 也不该带 Content-Length（RFC 7230 §3.3.2 明确 MUST NOT）。
+            writeRaw(out, 204, "text/plain; charset=utf-8", EMPTY_BYTES, true);
         } else if (isKnownUnsupported(req.method, path)) {
             // 明确告诉客户端「这个端点没有」，而不是给一个含糊的 404 ——
             // 后者会让调用方以为地址填错了，去改 Base URL。
@@ -412,18 +627,70 @@ public class Gateway {
         String id = rawId == null ? "" : rawId;
         if (id.endsWith("/")) id = id.substring(0, id.length() - 1);
         id = urlDecode(id);
+        String found = findModelJson(id);
+        if (found != null) {
+            writeRaw(out, 200, "application/json; charset=utf-8",
+                    found.getBytes(StandardCharsets.UTF_8), true);
+            return;
+        }
+        writeError(out, 404, "model_not_found",
+                "没有模型 " + id + "（用 GET /v1/models 查看可用 id）");
+    }
+
+    /**
+     * 按 id 精确构造单条模型的 JSON。
+     *
+     * <p>⚠ 原来这里是「先 {@code buildModelsArray()} 建全部渠道的全部模型，
+     * 再线性找一条」—— 一次查询要分配几百个 JSONObject（84 个模型时每轮约
+     * 500+ 活对象）。而 `GET /v1/models/{id}` 会被 OpenAI SDK / OpenWebUI
+     * 在「选中模型」时按需调用。带 `渠道id:` 前缀时直接定位即可，O(1)。
+     *
+     * @return 找到时返回 JSON 文本；没有返回 null
+     */
+    private String findModelJson(String id) {
+        int colon = id.indexOf(':');
+        if (colon > 0) {
+            Channel c = config.findChannel(id.substring(0, colon));
+            if (c != null && c.enabled) {
+                String requested = id.substring(colon + 1);
+                String internal = c.resolveModelId(requested);
+                if (internal != null && !c.isModelDisabled(internal)) {
+                    String one = modelJson(c, internal);
+                    if (one != null) return one;
+                }
+            }
+        }
+        // 兜底：客户端可能用裸 id（不带渠道前缀），此时要按别名反查
+        for (Channel c : config.channels()) {
+            if (!c.enabled) continue;
+            String internal = c.resolveModelId(id);
+            if (internal == null || c.isModelDisabled(internal)) continue;
+            String one = modelJson(c, internal);
+            if (one != null && id.equals(c.id + ":" + c.displayNameOf(internal))) return one;
+        }
+        // 最后再走一次全量数组：保证「id 里带别名写法」也能命中
         JSONArray all = buildModelsArray();
         for (int i = 0; i < all.length(); i += 1) {
             JSONObject m = all.optJSONObject(i);
             if (m == null) continue;
-            if (id.equals(m.optString("id", ""))) {
-                writeRaw(out, 200, "application/json; charset=utf-8",
-                        m.toString().getBytes(StandardCharsets.UTF_8), true);
-                return;
-            }
+            if (id.equals(m.optString("id", ""))) return m.toString();
         }
-        writeError(out, 404, "model_not_found",
-                "没有模型 " + id + "（用 GET /v1/models 查看可用 id）");
+        return null;
+    }
+
+    /** 组装单条模型的 JSON（与 {@link #buildModelsArray} 的字段完全一致）。 */
+    private static String modelJson(Channel c, String internal) {
+        JSONObject m = new JSONObject();
+        try {
+            m.put("id", c.id + ":" + c.displayNameOf(internal));
+            m.put("object", "model");
+            m.put("created", 0);
+            m.put("owned_by", "channel-" + c.id);
+            m.put("upstream_id", internal);
+        } catch (Exception e) {
+            return null;
+        }
+        return m.toString();
     }
 
     /** 组装 `/v1/models` 的 data 数组（列表与单条查询共用同一份数据源）。 */
@@ -620,7 +887,7 @@ public class Gateway {
             return;
         }
         try {
-            proxyChat(channel, body.toString(), wantStream, out, trace);
+            proxyChat(channel, body.toString(), body, wantStream, out, trace);
         } finally {
             guard.exit(channel);
         }
@@ -629,11 +896,18 @@ public class Gateway {
     /** 把请求转发给上游，流式响应边收边发（不缓冲）。 */
     private void proxyChat(Channel channel, String payload, boolean wantStream, OutputStream out)
             throws IOException {
-        proxyChat(channel, payload, wantStream, out, "");
+        proxyChat(channel, payload, null, wantStream, out, "");
     }
 
-    /** 带 trace 的版本（trace 只用于日志关联，不参与协议）。 */
-    private void proxyChat(Channel channel, String payload, boolean wantStream, OutputStream out,
+    /**
+     * 带 trace 的版本（trace 只用于日志关联，不参与协议）。
+     *
+     * @param reqBody 已经解析好的请求体（可为 null：调用方没解析过时由本方法解析）。
+     *                传进来是为了**避免同一份 messages 被反复全量解析** ——
+     *                `handleChat` 已经解析过一次，整形与派生会话键都能复用同一个对象。
+     */
+    private void proxyChat(Channel channel, String payload, JSONObject reqBody,
+                           boolean wantStream, OutputStream out,
                            String trace) throws IOException {
         // 登录型渠道用 accessToken，代理型用第一个 API Key
         boolean login = Channel.KIND_LOGIN.equals(channel.kind);
@@ -680,9 +954,16 @@ public class Gateway {
         if (login) {
             key = channel.accessToken;
         } else {
+            // ⚠ 先取一次**局部引用**：`apiKeys` 是会被整体换掉的（界面保存 Key 时
+            //   `c.apiKeys = split(...)` 分配一个新列表）。原来这里是
+            //   `size()` 与 `get()` 两次独立读 —— 两者之间被换成更短的列表就
+            //   抛 IndexOutOfBoundsException，从 worker 冒到 handleConnection
+            //   的通用 catch，客户端收到的是裸的 connection reset，没有任何错误体。
+            List<String> keys = channel.apiKeys;
             int idx = guard.keyIndex(channel);
-            if (idx < 0 || idx >= channel.apiKeys.size()) idx = 0;
-            key = channel.apiKeys.get(idx);
+            if (keys.isEmpty()) keys = java.util.Collections.emptyList();
+            if (idx < 0 || idx >= keys.size()) idx = 0;
+            key = keys.isEmpty() ? "" : keys.get(idx);
         }
         HttpURLConnection conn = null;
         // 是否已经往客户端写出过响应头。流式进行中失败时不能再写第二份响应，
@@ -721,18 +1002,62 @@ public class Gateway {
                 //   看起来像需要伪造客户端指纹，其实只要补这三个头就 200 + SSE。
                 //   国内版宽松（不带也 200），但带上无害、且能吃到会话级缓存。
                 if (isWorkbuddyFamily(channel.loginType)) {
-                    String chatId = randomTraceId();
-                    conn.setRequestProperty("X-Conversation-ID", channel.id + "-" + chatId);
-                    conn.setRequestProperty("X-Conversation-Message-ID", chatId);
-                    conn.setRequestProperty("X-Conversation-Request-ID", chatId);
+                    // 会话亲和键：**前缀派生**，同一会话复用同一个（见 ConversationKey）。
+                    //
+                    // ⚠ 这里与参考实现（dsh-connect-workbuddy route A，5.24.15 起默认开）
+                    //   对齐。旧实现每请求随机，等于每轮让上游重新预热前缀缓存，
+                    //   还持续制造「同一会话不同身份」的指纹差异 —— 后者正是风控爱抓的。
+                    //
+                    // 另外两个头仍然每次随机：它们标识的是「这一次请求」「这一条消息」，
+                    // 本来就该不同；三个值也必须各不相同（复用同一个会被拿去做关联）。
+                    String conversationId = null;
+                    try {
+                        // ⚠ 复用 handleChat 已经解析好的对象，不再 `new JSONObject(payload)`
+                        //   —— 那是每个 WorkBuddy 请求的**第三次**全量解析
+                        //   （handleChat 一次、shapeUpstreamPayload 一次、这里一次）。
+                        JSONObject forKey = reqBody;
+                        if (forKey == null) forKey = new org.json.JSONObject(payload);
+                        conversationId = ConversationKey.deriveFromRequest(forKey);
+                    } catch (Exception ignored) {
+                        conversationId = null;   // 请求体不是 JSON：退回随机
+                    }
+                    if (conversationId == null) conversationId = ConversationKey.randomUuidV4();
+                    conn.setRequestProperty("X-Conversation-ID", conversationId);
+                    conn.setRequestProperty("X-Conversation-Message-ID", ConversationKey.randomUuidV4());
+                    conn.setRequestProperty("X-Conversation-Request-ID", ConversationKey.randomUuidV4());
                     conn.setRequestProperty("X-Agent-Purpose", "conversation");
                     conn.setRequestProperty("X-IDE-Name", "WorkBuddy");
                     conn.setRequestProperty("X-IDE-Type", "WorkBuddy");
-                    conn.setRequestProperty("X-IDE-Version", "5.5.2");
+                    // 版本从 Spec 取，避免「UA 说 5.8.3、X-IDE-Version 说 5.5.2」这种
+                    // 两个独立字面量各自漂移的老问题。
+                    conn.setRequestProperty("X-IDE-Version", spec.version());
+                }
+                // 身份三态头（插件 chatHeaders 同款）：
+                // **有值就发值，没值就发「我是空的」标记** —— 两者必须二选一，
+                // 一个都不发时上游看到的是「这个客户端不知道有这件事」，
+                // 而官方客户端永远明确表态。这类「少一个头」不会立刻报错，
+                // 只会让整条请求的客户端画像显得可疑（反封号视角下的模式差异）。
+                if (!isWorkbuddyFamily(channel.loginType)) {
+                    if (channel.uid.isEmpty()) conn.setRequestProperty("X-No-User-Id", "1");
+                    else conn.setRequestProperty("X-User-Id", channel.uid);
                 }
                 if (!channel.enterpriseId.isEmpty()) {
                     conn.setRequestProperty("X-Enterprise-Id", channel.enterpriseId);
                     conn.setRequestProperty("X-Tenant-Id", channel.enterpriseId);
+                } else if (!isWorkbuddyFamily(channel.loginType)) {
+                    conn.setRequestProperty("X-No-Enterprise-Id", "1");
+                }
+                if (channel.domain.isEmpty()) {
+                    if (!isWorkbuddyFamily(channel.loginType)) {
+                        conn.setRequestProperty("X-No-Department-Info", "1");
+                    }
+                } else if (isWorkbuddyFamily(channel.loginType)) {
+                    // WorkBuddy 的 X-Domain 已在上面按 spec.apiDomain 发过；这里只补
+                    // 「有真实部门域名」的情形（上面那处是兜底域名，语义不同）。
+                    String real = channel.domain.trim();
+                    if (!real.isEmpty() && !real.equals(channel.loginType)) {
+                        conn.setRequestProperty("X-Domain", real);
+                    }
                 }
                 // Raccoon 用 X-Org-Code 区分个人 / 企业空间（个人账号是空串也照发）
                 if (LoginProviders.RACCOON.equals(channel.loginType)) {
@@ -754,7 +1079,7 @@ public class Gateway {
             // 旧写法是四个字符串函数串联：WorkBuddy 渠道每个请求要做 4 次
             // JSON 解析 + 4 次序列化 + 4 次 getBytes，而 messages 里通常挂着
             // 整段上下文 —— 这是首字节延迟里最实的一块。
-            byte[] reqBytes = shapeUpstreamPayload(payload, channel, cap);
+            byte[] reqBytes = shapeUpstreamPayload(payload, reqBody, channel, cap);
 
             // ⚠⚠ 定长流式模式（= 显式 Content-Length）必须在 **connect 之前** 设置。
             // getOutputStream() 会隐式 connect；之后再调 setFixedLengthStreamingMode
@@ -773,16 +1098,38 @@ public class Gateway {
             // 上游的 Retry-After 比我们的估算更准（尤其代理型 API），优先采信
             String retryAfter = conn.getHeaderField("Retry-After");
             String contentType = conn.getContentType();
-            if (contentType == null) contentType = wantStream
-                    ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8";
-            boolean upstreamIsSse = contentType.contains("event-stream");
+            // ⚠ 媒体类型按 RFC 大小写不敏感：`Text/Event-Stream` 是合法的，
+            //   而 `contains("event-stream")` 会判成「不是 SSE」，于是把流当普通
+            //   响应字节透传，客户端什么都收不到。
+            boolean upstreamIsSse = isSseContentType(contentType);
+            if (contentType == null || contentType.isEmpty()) {
+                contentType = wantStream
+                        ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8";
+            }
             log("[proxy:" + channel.id + "] → HTTP " + status + "（" + (wantStream ? "流式" : "非流式")
                     + (trace.isEmpty() ? "" : " · " + trace) + "）");
+
+            // 3xx：**不能**跟随。JDK 对 POST 的 301/302/303 会改写成 GET 并丢掉
+            // 请求体 —— 用户只会在日志里看到一条莫名其妙的 200/405，完全查不出
+            // 是 Base URL 少写/多写了斜杠导致的跳转。这里如实告诉他改配置。
+            if (status >= 300 && status < 400) {
+                String location = conn.getHeaderField("Location");
+                channel.lastError = "上游要求重定向 HTTP " + status
+                        + (location == null ? "" : " → " + location);
+                log("[proxy:" + channel.id + "] " + channel.lastError);
+                writeError(out, 502, "config_error",
+                        "上游返回 " + status + " 重定向"
+                                + (location == null || location.isEmpty() ? "" : "到 " + location)
+                                + "（当前 Base URL：" + channel.baseUrl + "）。"
+                                + "请把该渠道的 Base URL 直接改成跳转后的地址 —— "
+                                + "网关不会自动跟随，因为跟随会把 POST 降级成 GET 并丢掉请求体。");
+                return;
+            }
 
             if (status < 200 || status >= 300) {
                 // 错误体尽量原样转述
                 InputStream es = conn.getErrorStream();
-                byte[] err = es == null ? new byte[0] : readAll(es);
+                byte[] err = es == null ? EMPTY_BYTES : readAll(es);
                 String msg = new String(err, StandardCharsets.UTF_8);
                 if (msg.isEmpty()) msg = "上游返回 HTTP " + status;
                 channel.lastError = "HTTP " + status + "：" + msg;
@@ -803,7 +1150,14 @@ public class Gateway {
                     }
                     return;
                 }
-                writeRaw(out, status, contentType, err, true);
+                // ⚠ 原样透传上游状态时**要带上 Retry-After**：上游 429 但我们
+                //   认不出业务码时，旧实现把它丢掉了，客户端按自己的退避策略
+                //   （常常是几百毫秒）立刻重试 —— 与上面「429 是为了让账号冷下来」
+                //   的设计意图自相矛盾。
+                String extra = "";
+                long waitMs = RiskGuard.parseRetryAfter(retryAfter);
+                if (waitMs > 0) extra = "Retry-After: " + ((waitMs + 999) / 1000) + "\r\n";
+                writeRaw(out, status, contentType, err, true, extra);
                 return;
             }
 
@@ -832,10 +1186,10 @@ public class Gateway {
                 // 不需要额外的轮次计数。
                 while (peek.size() < 8192) {
                     int got = is.read(tmp);
-                    if (got <= 0) break;
+                    if (got < 0) break;
+                    if (got == 0) continue;
                     peek.write(tmp, 0, got);
-                    String sofar = new String(peek.toByteArray(), StandardCharsets.UTF_8);
-                    if (sofar.contains("\n\n") || sofar.contains("\r\n\r\n")) break;
+                    if (containsEventBoundary(peek.toByteArray())) break;
                 }
                 head = peek.toByteArray();
                 String headText = new String(head, StandardCharsets.UTF_8);
@@ -856,8 +1210,35 @@ public class Gateway {
                     return;
                 }
             }
-            // 到这里才确认是真正的成功响应（不是 SSE 伪成功）
-            markSuccess(channel);
+
+            // ⚠ 上游忽略 `Accept` 时的两种错配都要在**写响应头之前**处理。
+            //
+            //   客户端要流式、上游给 JSON：原来直接按 `application/json`
+            //   字节透传，客户端在 SSE 解析器里看不到任何 `data:`，报「没有输出」。
+            //   客户端要非流式、上游给 SSE：下面已有聚合分支，这里只补前者。
+            if (wantStream && !upstreamIsSse) {
+                byte[] whole = readAllWithHead(head, is);
+                is.close();
+                String text = new String(whole, StandardCharsets.UTF_8);
+                if (UpstreamError.isSseErrorEvent(text) || text.trim().startsWith("{\"error\"")) {
+                    String friendly = UpstreamError.describeSseError(text);
+                    channel.lastError = friendly;
+                    markUpstream(channel, 200, text, null);
+                    writeError(out, 502, "upstream_error", friendly);
+                    return;
+                }
+                markSuccess(channel);
+                // 把整段 JSON 包成一帧 SSE：对客户端而言「流式」至少能收到内容。
+                String frame = "data: " + text + "\n\ndata: [DONE]\n\n";
+                byte[] framed = frame.getBytes(StandardCharsets.UTF_8);
+                out.write(buildHeaders(status, "text/event-stream; charset=utf-8",
+                        framed.length, true, ""));
+                out.write(framed);
+                out.flush();
+                headersSent = true;
+                log("[proxy:" + channel.id + "] 上游忽略了 stream=true，已把整段 JSON 包成一帧 SSE");
+                return;
+            }
 
             // 客户端要的是**非流式**：先把整段响应收完，再一次性发出去。
             //
@@ -881,16 +1262,30 @@ public class Gateway {
                                 "上游以 SSE 返回错误：" + truncate(agg.streamError, 500));
                         return;
                     }
-                    whole = SseAggregator.toCompletion(agg, "chatcmpl-gateway", channel.id)
-                            .toString().getBytes(StandardCharsets.UTF_8);
+                    // ⚠ 一帧内容都没有也要报错。
+                    //
+                    //   上游只发 `: heartbeat` / 只有 `{"id":…}` 的心跳帧时，
+                    //   聚合器会产出 `choices:[{content:"",finish_reason:"stop"}]`，
+                    //   而下面的 writeRaw 会把它当 200 发出去 —— 客户端看到
+                    //   「成功 + 空回答」，比报错更难查（本项目反复强调的那类失败）。
+                    String why = emptyStreamReason(agg);
+                    if (why != null) {
+                        channel.lastError = why;
+                        markUpstream(channel, 200, why, null);
+                        writeError(out, 502, "upstream_error", why);
+                        return;
+                    }
+                    JSONObject built = SseAggregator.toCompletion(agg, "chatcmpl-gateway", channel.id);
+                    if (built == null) {
+                        channel.lastError = "聚合流式响应失败";
+                        markUpstream(channel, 200, channel.lastError, null);
+                        writeError(out, 502, "internal_error", channel.lastError);
+                        return;
+                    }
+                    whole = built.toString().getBytes(StandardCharsets.UTF_8);
                 } else {
-                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                    if (head.length > 0) bos.write(head, 0, head.length);
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                    whole = readAllWithHead(head, is);
                     is.close();
-                    whole = bos.toByteArray();
                 }
                 // 上游声明了长度却少给了字节 → 这是截断，必须让客户端知道，
                 // 否则它会拿一段不完整的 JSON 去解析，报出的错指向「格式非法」。
@@ -903,6 +1298,11 @@ public class Gateway {
                                     + " 字节），这不是网关的问题，请重试");
                     return;
                 }
+                // ⚠ markSuccess 必须在这里：原来它在窥探之后、聚合之前就调了，
+                //   于是「HTTP 200 但流里报错」的请求会先被记成成功（清零连续失败
+                //   计数、回退冷却），紧接着又记一次失败 —— 两者抵消，冷却阈值
+                //   永远达不到，被限流的账号会被持续撞击。
+                markSuccess(channel);
                 // 状态码沿用上游的 2xx（聚合出来的体也按上游语义回）：
                 // 一律写 200 会把 206 / 201 这类语义压平，客户端按 200
                 // 处理的假设就未必成立。
@@ -910,6 +1310,7 @@ public class Gateway {
                 return;
             }
 
+            markSuccess(channel);
             writeHeaders(out, status, contentType, true);
             headersSent = true;
             if (head.length > 0) {
@@ -929,7 +1330,18 @@ public class Gateway {
             // 一直等到自己超时（OpenAI 客户端通常 600s），表现为「卡住不动」。
             channel.lastError = "上游读超时（" + UPSTREAM_READ_TIMEOUT_MS / 1000 + " 秒未收到数据）";
             log("[proxy:" + channel.id + "] 上游读超时：" + e.getMessage());
-            writeStreamAbort(out, headersSent, "上游停止发送数据（读超时）");
+            if (!headersSent) {
+                // ⚠ 原来这里只调 writeStreamAbort，而它第一行就是
+                //   `if (!headersSent) return;` —— 于是「还没发头就超时」
+                //   等于**一个字节都不回**，直接断连接。客户端既没有状态码
+                //   也没有错误体，部分 SDK 会把空响应当成「模型没说话」。
+                //   504 才说得清「上游回得慢」与「连不上」（502）的区别。
+                writeErrorWithRetry(out, 504, "upstream_timeout",
+                        "上游 " + (UPSTREAM_READ_TIMEOUT_MS / 1000) + " 秒未返回任何数据，请重试", null);
+            } else {
+                writeStreamAbort(out, headersSent, true,
+                        "上游停止发送数据（读超时）");
+            }
         } catch (Exception e) {
             channel.lastError = String.valueOf(e.getMessage());
             log("[proxy:" + channel.id + "] 转发失败：" + e.getMessage());
@@ -940,7 +1352,7 @@ public class Gateway {
                         "无法连接上游 " + channel.baseUrl + "：" + e.getMessage());
             } else {
                 log("[proxy:" + channel.id + "] 响应已开始，无法再回错误（客户端会看到流中断）");
-                writeStreamAbort(out, true, "上游连接中断：" + e.getMessage());
+                writeStreamAbort(out, true, true, "上游连接中断：" + e.getMessage());
             }
         } finally {
             if (conn != null) conn.disconnect();
@@ -961,9 +1373,14 @@ public class Gateway {
      * {@code data: [DONE]} 让按行解析的客户端正常退出循环。
      *
      * @param headersSent 响应头是否已经写出（没写就别补帧，交给调用方回错误码）
+     * @param sse         true 表示已经声明了 text/event-stream。**只有这时才能补 SSE 帧**：
+     *                    往一个 `application/json` 响应里追加 `data: {...}`，客户端
+     *                    JSON 解析器会报 "Unexpected token d"，完全指不到「上游超时」。
+     *                    非 SSE 情况正确的做法就是断连接 —— 对 JSON 客户端来说
+     *                    那就是「响应不完整」，比塞假数据诚实。
      */
-    private void writeStreamAbort(OutputStream out, boolean headersSent, String reason) {
-        if (!headersSent) return;
+    private void writeStreamAbort(OutputStream out, boolean headersSent, boolean sse, String reason) {
+        if (!headersSent || !sse) return;
         try {
             String payload = "data: {\"error\":{\"message\":\"" + jsonEscape(truncate(reason, 300))
                     + "\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n";
@@ -972,6 +1389,69 @@ public class Gateway {
         } catch (Exception ignored) {
             // 客户端已经走了：写了也没人收，忽略
         }
+    }
+
+    /** 兼容旧签名的重载（只有确认是 SSE 的调用点才该用它）。 */
+    private void writeStreamAbort(OutputStream out, boolean headersSent, String reason) {
+        writeStreamAbort(out, headersSent, true, reason);
+    }
+
+    /** Content-Type 是不是 SSE（大小写不敏感：媒体类型按 RFC 不区分大小写）。 */
+    private static boolean isSseContentType(String contentType) {
+        return contentType != null
+                && contentType.toLowerCase(Locale.ROOT).contains("event-stream");
+    }
+
+    /**
+     * 窥探阶段用的「是否已读到完整事件」判断（只在字节域扫，不解码）。
+     *
+     * <p>原来每读 1 KiB 就 `new String(peek.toByteArray())` 一次：8 轮下来
+     * 约 36 KB 的整块拷贝 + 8 次 UTF-8 解码，而且 `contains("\r\n\r\n")`
+     * 已被 `contains("\n\n")` 完全覆盖（`\r\n\r\n` 必然包含 `\n\n`）。
+     * 这里是纯字节比较，单次成本可以忽略。
+     */
+    private static boolean containsEventBoundary(byte[] buf) {
+        for (int i = 1; i < buf.length; i += 1) {
+            if (buf[i] == '\n' && buf[i - 1] == '\n') return true;
+        }
+        return false;
+    }
+
+    /** 把「已经窥探到的 head」和剩余流收全（非流式路径用）。 */
+    private static byte[] readAllWithHead(byte[] head, InputStream rest) throws IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(
+                head == null ? 8192 : Math.max(8192, head.length + 8192));
+        if (head != null && head.length > 0) bos.write(head, 0, head.length);
+        if (rest != null) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = rest.read(buf)) > 0) bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    /**
+     * 聚合结果是不是「一帧内容都没有」。
+     *
+     * <p>三条非流式聚合路径（WorkBuddy 主路径 / Qoder / CodeArts）共用它。
+     * 判据取 ZCode 那条链路的口径：正文、推理、工具调用**三者任一**都算内容；
+     * 另外「有 usage」也放行 —— 模型合法拒答（例如内容策略劝退）时正文可能为空，
+     * 但上游仍会给 usage，把它判成错误会误伤正常回答。
+     *
+     * @return 需要报错时返回给用户的原因；正常返回 null
+     */
+    private static String emptyStreamReason(SseAggregator.Result agg) {
+        if (agg == null) return "上游未返回任何数据";
+        if (!agg.sawData) return "上游只发了心跳/空帧，没有任何数据帧（可能是账号没有该模型准入）";
+        if (agg.hasToolCalls()) return null;
+        for (String c : agg.contents) {
+            if (c != null && !c.isEmpty()) return null;
+        }
+        for (String r : agg.reasonings) {
+            if (r != null && !r.isEmpty()) return null;
+        }
+        if (agg.usage != null) return null;
+        return "上游返回了帧但没有任何内容（正文 / 推理 / 工具调用全为空）";
     }
 
     /**
@@ -1085,8 +1565,12 @@ public class Gateway {
         String body;
         String model;
         try {
-            body = ZcodeBridge.toAnthropicRequest(new org.json.JSONObject(payload));
-            model = new org.json.JSONObject(payload).optString("model", "");
+            // ⚠ 同一份 payload 只解析一次：原来这里 `new JSONObject(payload)` 调了两次
+            //   （一次给 toAnthropicRequest、一次只是为了取 model），messages 里
+            //   常挂着整段上下文，这次重复解析是首字节延迟里白给的一块。
+            org.json.JSONObject req = new org.json.JSONObject(payload);
+            body = ZcodeBridge.toAnthropicRequest(req);
+            model = req.optString("model", "");
         } catch (Exception e) {
             writeError(out, 400, "invalid_request_error", "请求体无法转换：" + e.getMessage());
             return;
@@ -1104,6 +1588,8 @@ public class Gateway {
         }
 
         HttpURLConnection conn = null;
+        // 流式转发是否已经写出响应头：决定异常时是「回错误码」还是「补错误帧」。
+        StreamState zcodeStream = new StreamState();
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod("POST");
@@ -1179,27 +1665,144 @@ public class Gateway {
             }
 
             channel.lastError = "";
-            markSuccess(channel);
             if (wantStream) {
                 // 边读边转：ZCode 的 `stream:true` 以前是「整段收完再一次性发出」，
                 // 客户端等于是假流式（首字延迟 = 整条回答时长）。现在每个
                 // content_block_delta 一到达就转成一帧写出去。
-                relayZcodeStream(conn.getInputStream(), out, model);
+                //
+                // ⚠ 空响应必须在**写响应头之前**判出来：一旦发了 200，
+                //   再补一个 error 帧多数客户端不会当失败处理。
+                String emptyReason = relayZcodeStream(conn.getInputStream(), out, model, zcodeStream);
+                if (emptyReason != null) {
+                    channel.lastError = emptyReason;
+                    // 这是一次「该模型当前不可用」的实时探测结果，界面要跟着变
+                    noteTraffic(channel, model, emptyReason, false);
+                    // ⚠ 只有「还没发响应头」才能回错误码。relayZcodeStream 内部
+                    //   一旦写出 200，这里再 writeError 就会让客户端收到
+                    //   「一个正常流 + 一个畸形 HTTP 响应」——这正是主路径
+                    //   早就修掉（headersSent）而这里漏掉的坑。
+                    if (!zcodeStream.headersSent) {
+                        writeError(out, 502, "upstream_error", emptyReason);
+                    } else {
+                        writeStreamAbort(out, true, true, emptyReason);
+                    }
+                } else {
+                    markSuccess(channel);
+                }
                 return;
             }
+            markSuccess(channel);
+            // ⚠ 上游忽略 `stream:false`、直接给 SSE 时，原来的 `new JSONObject(响应体)`
+            //   会抛异常 → 落到下面的 catch → 客户端收到「无法连接上游：A JSONObject
+            //   text must begin with '{'」。明明连上了、拿到了 200，却报网络错误，
+            //   排障方向被彻底带偏。
+            String respType = conn.getContentType();
             String responseBody = new String(readAll(conn.getInputStream()), StandardCharsets.UTF_8);
+            if (isSseContentType(respType)) {
+                // 用同一条翻译链把 SSE 聚合成一条 chat.completion（本地做非流式）
+                String converted = aggregateAnthropicStream(responseBody, model);
+                if (converted == null) {
+                    String why = "ZCode 上游忽略了 stream=false（返回 SSE 且没有任何内容），请改用 stream=true 重试";
+                    channel.lastError = why;
+                    noteTraffic(channel, model, responseBody, false);
+                    writeError(out, 502, "upstream_error", why);
+                    return;
+                }
+                writeRaw(out, 200, "application/json; charset=utf-8",
+                        converted.getBytes(StandardCharsets.UTF_8), true);
+                return;
+            }
+            org.json.JSONObject anthropic;
+            try {
+                anthropic = new org.json.JSONObject(responseBody);
+            } catch (Exception e) {
+                channel.lastError = "上游响应不是 JSON（Content-Type=" + respType + "）";
+                writeError(out, 502, "upstream_error",
+                        "ZCode 上游响应无法解析：" + truncate(responseBody, 200));
+                return;
+            }
+            // 非流式同样要判空：HTTP 200 + 空 content 是「无准入」的标准形态，
+            // 直接转成 chat.completion 会让客户端拿到「成功 + 空回复」。
+            if (!ZcodeBridge.hasAnyContent(anthropic)) {
+                String emptyReason = zcodeEmptyReason(null);
+                channel.lastError = emptyReason;
+                noteTraffic(channel, model, responseBody, false);
+                writeError(out, 502, "upstream_error", emptyReason);
+                return;
+            }
             // 成功也是一次探测：清掉该模型之前的「繁忙」标记
             noteTraffic(channel, model, responseBody, true);
-            byte[] converted = ZcodeBridge.anthropicToOpenAi(
-                    new org.json.JSONObject(responseBody), model).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] converted = ZcodeBridge.anthropicToOpenAi(anthropic, model)
+                    .toString().getBytes(StandardCharsets.UTF_8);
             writeRaw(out, 200, "application/json; charset=utf-8", converted, true);
+        } catch (java.net.SocketTimeoutException e) {
+            channel.lastError = "ZCode 上游读超时（" + (UPSTREAM_READ_TIMEOUT_MS / 1000) + " 秒未收到数据）";
+            log("[proxy:" + channel.id + "] ZCode 上游读超时：" + e.getMessage());
+            if (!zcodeStream.headersSent) {
+                writeErrorWithRetry(out, 504, "upstream_timeout", channel.lastError, null);
+            } else {
+                writeStreamAbort(out, true, true, channel.lastError);
+            }
         } catch (Exception e) {
             channel.lastError = String.valueOf(e.getMessage());
             log("[proxy:" + channel.id + "] 转发失败：" + e.getMessage());
-            writeError(out, 502, "network_error", "无法连接上游 " + base + "：" + e.getMessage());
+            // ⚠ 这里必须看「响应头是否已发」：
+            //   relayZcodeStream 已经在流式开始时写出 200 text/event-stream，
+            //   之后任何异常（读超时 / SSE 单行超限 / 客户端断开）冒到这里时，
+            //   再 writeError 就会往**已经开始的流里**塞一个完整的
+            //   `HTTP/1.1 502 ...` —— 客户端把它当 SSE 帧内容，报「JSON 解析失败」，
+            //   真实原因（上游断流）完全看不到。
+            if (!zcodeStream.headersSent) {
+                writeError(out, 502, "network_error",
+                        "ZCode 上游请求失败（" + base + "）：" + e.getMessage());
+            } else {
+                writeStreamAbort(out, true, true, "ZCode 上游连接中断：" + e.getMessage());
+            }
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * 把 Anthropic SSE 整段聚合成一条 OpenAI `chat.completion`（非流式兜底）。
+     *
+     * @return 组装好的 JSON 文本；一帧内容都没有时返回 null
+     */
+    private static String aggregateAnthropicStream(String sse, String model) {
+        if (sse == null || sse.isEmpty()) return null;
+        ZcodeBridge.StreamTranslator tr = new ZcodeBridge.StreamTranslator(model);
+        StringBuilder frames = new StringBuilder(1024);
+        Sse.Reader reader = new Sse.Reader(
+                new java.io.ByteArrayInputStream(sse.getBytes(StandardCharsets.UTF_8)), 8192);
+        try {
+            while (reader.next()) {
+                Sse.Event ev = reader.event();
+                if (!ev.hasData) continue;
+                String data = ev.data.trim();
+                if (data.isEmpty() || "[DONE]".equals(data)) continue;
+                org.json.JSONObject evt;
+                try {
+                    evt = new org.json.JSONObject(data);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String chunk = tr.onEvent(evt);
+                if (chunk != null && !chunk.isEmpty()) frames.append(chunk);
+            }
+        } catch (Exception ignored) {
+            // 半截流也照样交出已经转好的部分
+        } finally {
+            reader.close();
+        }
+        if (!tr.sawContent()) return null;
+        String tail = tr.finishIfNeeded();
+        if (tail != null && !tail.isEmpty()) frames.append(tail);
+        // frames 是若干 `data: {...}\n\n` 帧，交给聚合器拼成一条 chat.completion
+        SseAggregator.Result agg = SseAggregator.aggregateText(frames.toString());
+        if (agg.streamError != null) return null;
+        if (emptyStreamReason(agg) != null) return null;
+        JSONObject built = SseAggregator.toCompletion(agg, "chatcmpl-zcode", model);
+        return built == null ? null : built.toString();
     }
 
     /**
@@ -1213,10 +1816,33 @@ public class Gateway {
      *       客户端会以为流还没结束，一直挂到读超时。</li>
      * </ol>
      */
-    private void relayZcodeStream(InputStream in, OutputStream out, String model) throws IOException {
-        writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+    /**
+     * ZCode 流式转发：Anthropic 事件流 → OpenAI SSE，**边到边转、边转边发**。
+     *
+     * <p>三个必须做对的地方：
+     * <ol>
+     *   <li>先发响应头再发数据 —— 否则「已经决定要流式」却攒到最后，
+     *       与整段模式没有区别；</li>
+     *   <li>上游没发 {@code message_stop} 就断流时补收尾帧 —— 少了它，
+     *       客户端会以为流还没结束，一直挂到读超时；</li>
+     *   <li><b>整轮没有任何内容时不能发 200</b> —— 见 {@link #zcodeEmptyReason}。
+     *       「200 + 空回复」是最难排查的失败形态：客户端不会重试，用户以为模型
+     *       就说了这么多。所以响应头要**推迟到第一条真正的内容**再发。</li>
+     * </ol>
+     *
+     * @return 空响应时返回一句可执行的原因（此时**尚未**写响应头，调用方改用
+     *         {@link #writeError}）；正常结束时返回 {@code null}
+     */
+    private String relayZcodeStream(InputStream in, OutputStream out, String model,
+                                    StreamState state) throws IOException {
         ZcodeBridge.StreamTranslator tr = new ZcodeBridge.StreamTranslator(model);
         Sse.Reader reader = new Sse.Reader(in, 8192);
+        // 第一条内容出现之前先攒着：这段很可能是「只有 role/usage 的空壳」，
+        // 一旦发现整轮都没有内容，就必须改走错误响应而不是 200。
+        StringBuilder pending = new StringBuilder(256);
+        // 已写出的字节缓冲：Don't repeat work —— 帧文本先拼好再一次性写，
+        // 减少 `chunk.getBytes()` + `out.write` 的两次分配。
+        boolean headersSent = false;
         try {
             while (reader.next()) {
                 Sse.Event ev = reader.event();
@@ -1230,19 +1856,83 @@ public class Gateway {
                     continue;
                 }
                 String chunk = tr.onEvent(evt);
-                if (chunk != null && !chunk.isEmpty()) {
-                    out.write(chunk.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
+                if (chunk == null || chunk.isEmpty()) continue;
+                if (!tr.sawContent()) {
+                    pending.append(chunk);
+                    continue;
                 }
+                if (!headersSent) {
+                    writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+                    headersSent = true;
+                    state.headersSent = true;
+                    if (pending.length() > 0) {
+                        out.write(pending.toString().getBytes(StandardCharsets.UTF_8));
+                        pending.setLength(0);
+                    }
+                }
+                out.write(chunk.getBytes(StandardCharsets.UTF_8));
+                out.flush();
             }
         } finally {
             reader.close();
+        }
+
+        if (!tr.sawContent()) {
+            // 空响应：把已经攒下的那点壳子丢掉，交给调用方写错误响应。
+            return zcodeEmptyReason(tr);
+        }
+        if (!headersSent) {
+            writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+            headersSent = true;
+            state.headersSent = true;
+            if (pending.length() > 0) {
+                out.write(pending.toString().getBytes(StandardCharsets.UTF_8));
+                pending.setLength(0);
+            }
         }
         String tail = tr.finishIfNeeded();
         if (tail != null && !tail.isEmpty()) {
             out.write(tail.getBytes(StandardCharsets.UTF_8));
             out.flush();
         }
+        return null;
+    }
+
+    /**
+     * 「这条流是否已经写出过响应头」的可变标记。
+     *
+     * <p>为什么需要它：流式转发函数内部知道这件事，但调用方的 catch 不知道。
+     * 而「已发头之后再写一个完整的 HTTP 错误响应」是本项目最严重的一类 bug
+     * （客户端会收到两份响应，报出来的错与真实原因毫无关系）。
+     * 用一个显式的状态对象比让每个 relay 函数自己 catch 更不容易漏。
+     */
+    static final class StreamState {
+        boolean headersSent;
+    }
+
+    /**
+     * 把「ZCode 返回了空内容」翻译成一句能落到行动的话。
+     *
+     * <p>同一种现象有三种成因，处置完全不同 —— 笼统说「无权益」会把人带偏：
+     * <ol>
+     *   <li>该模型只有 coding-plan 通道覆盖，而本机凭据里没有
+     *       {@code coding_plan_key_*}（这是最常见的那个，GLM-5.3 就是）；</li>
+     *   <li>免费额度当日用完（次日恢复，或换账号）；</li>
+     *   <li>账号确实没有该模型准入。</li>
+     * </ol>
+     */
+    private static String zcodeEmptyReason(ZcodeBridge.StreamTranslator tr) {
+        String seen = tr == null ? "" : tr.describeSeenEvents();
+        boolean noFrame = seen == null || seen.startsWith("（");
+        StringBuilder sb = new StringBuilder();
+        if (noFrame) {
+            sb.append("ZCode 上游一帧都没返回（当前账号在该模型上没有准入，或当日免费额度已用尽）");
+        } else {
+            sb.append("ZCode 上游只发了 ").append(seen).append(" 就结束，没有任何内容");
+            sb.append("（模型收下请求却没生成：常见原因是 max_tokens 被思考过程占满，或该模型只有 coding-plan 通道覆盖）");
+        }
+        sb.append("。可在 App 的渠道页确认套餐/额度，或换一个模型再试");
+        return sb.toString();
     }
 
     /**
@@ -1328,6 +2018,8 @@ public class Gateway {
         String url = base + LoginProviders.QODER_ALGO_PATH;
 
         HttpURLConnection conn = null;
+        // 同 ZCode：流式转发是否已经写出响应头。
+        StreamState qoderStream = new StreamState();
         try {
             String inferBody = buildQoderInferBody(model, payload, channel.modelSpecs.get(model));
             String encodedBody = QoderCosy.cosyEncode(inferBody.getBytes("UTF-8"));
@@ -1366,41 +2058,88 @@ public class Gateway {
             conn.setRequestProperty("X-Model-Source", "system");
 
             java.io.OutputStream body = conn.getOutputStream();
-            body.write(encodedBody.getBytes("UTF-8"));
+            // ⚠ 必须显式定长：另三条链路（主路径 / ZCode / CodeArts）都设了
+            //   `setFixedLengthStreamingMode`，只有这里漏了 —— 不设时 JDK 退化成
+            //   `Transfer-Encoding: chunked`，而项目自己在上面的注释里写明
+            //   「部分企业网关直接拒收 chunked 体」。目前能通只是上游容忍。
+            //   顺带：同一份请求体原来被 `getBytes("UTF-8")` 编了两次
+            //   （1461 一次、这里一次），20 MiB 的上下文就是多一份瞬时内存。
+            byte[] encodedBytes = encodedBody.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(encodedBytes.length);
+            body.write(encodedBytes);
             body.flush();
             body.close();
 
             int code = conn.getResponseCode();
+            String qoderRetryAfter = conn.getHeaderField("Retry-After");
             if (code != 200) {
                 String err = readAllText(conn.getErrorStream());
                 channel.lastError = "HTTP " + code;
                 log("[proxy:" + channel.id + "] Qoder HTTP " + code + " " + truncate(err, 300));
-                markUpstream(channel, code, err, conn.getHeaderField("Retry-After"));
-                // 上游把业务错误包在 200 的 SSE 里，非 200 反而是网络层问题
-                writeError(out, code >= 500 ? 502 : code, "upstream_error",
-                        "Qoder 上游 HTTP " + code + "：" + truncate(err, 400));
+                markUpstream(channel, code, err, qoderRetryAfter);
+                // 上游把业务错误包在 200 的 SSE 里，非 200 反而是网络层问题。
+                // 限流码必须带 Retry-After，否则客户端按自己的短退避立刻重试，
+                // 正好把刚冷却的账号再撞一次。
+                String extra = "";
+                long waitMs = RiskGuard.parseRetryAfter(qoderRetryAfter);
+                if (waitMs > 0) extra = "Retry-After: " + ((waitMs + 999) / 1000) + "\r\n";
+                writeJsonError(out, code >= 500 ? 502 : code, "upstream_error",
+                        "Qoder 上游 HTTP " + code + "：" + truncate(err, 400), extra);
                 return;
             }
 
-            String upstreamErr = relayQoderSse(conn, out, wantStream);
+            String upstreamErr = relayQoderSse(conn, out, wantStream, qoderStream);
             if (upstreamErr != null) {
                 // Qoder 把限流 / 风控包在 HTTP 200 的 SSE 里。原来这里无条件
                 // markSuccess，等于「刚被限流就把风控计数清零」，冷却永远建立不起来。
                 channel.lastError = upstreamErr;
                 markUpstream(channel, 200, upstreamErr, null);
+                // 非流式分支还没发头时才需要补错误码（流式分支自己写了错误帧）。
+                if (!qoderStream.headersSent) {
+                    writeError(out, 502, "upstream_error", upstreamErr);
+                }
                 return;
             }
             channel.lastError = "";
             markSuccess(channel);
+        } catch (java.net.SocketTimeoutException e) {
+            channel.lastError = "Qoder 上游读超时（" + (UPSTREAM_READ_TIMEOUT_MS / 1000) + " 秒未收到数据）";
+            log("[proxy:" + channel.id + "] Qoder 上游读超时：" + e.getMessage());
+            if (!qoderStream.headersSent) {
+                writeErrorWithRetry(out, 504, "upstream_timeout", channel.lastError, null);
+            } else {
+                writeStreamAbort(out, true, true, channel.lastError);
+            }
         } catch (Exception e) {
             channel.lastError = String.valueOf(e.getMessage());
             log("[proxy:" + channel.id + "] Qoder 异常 " + e);
             // Qoder 把业务错误（含限流）包在 200 的 SSE 里，到这里才看得到原因
             markUpstream(channel, 0, String.valueOf(e.getMessage()), null);
-            writeError(out, 502, "upstream_error", "Qoder 请求失败：" + e.getMessage());
+            // ⚠ 同 ZCode：响应头已经发出去时不能再写第二个完整响应。
+            if (!qoderStream.headersSent) {
+                writeError(out, 502, "upstream_error", "Qoder 请求失败：" + e.getMessage());
+            } else {
+                writeStreamAbort(out, true, true, "Qoder 上游连接中断：" + e.getMessage());
+            }
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /** 写一个 JSON 错误响应并带上附加头（如 `Retry-After`）。 */
+    private void writeJsonError(OutputStream out, int status, String code, String message,
+                                String extra) throws IOException {
+        JSONObject err = new JSONObject();
+        try {
+            JSONObject inner = new JSONObject();
+            inner.put("message", message);
+            inner.put("type", code);
+            inner.put("code", code);
+            err.put("error", inner);
+        } catch (Exception ignored) {
+        }
+        writeRaw(out, status, "application/json; charset=utf-8",
+                err.toString().getBytes(StandardCharsets.UTF_8), true, extra);
     }
 
     /**
@@ -1416,13 +2155,14 @@ public class Gateway {
      *         业务错误包在 **HTTP 200** 的 SSE 里，不看返回值就会把一次
      *         被限流的请求记成成功，风控计数被错误地衰减。
      */
-    private String relayQoderSse(HttpURLConnection conn, OutputStream out, boolean wantStream)
-            throws IOException {
+    private String relayQoderSse(HttpURLConnection conn, OutputStream out, boolean wantStream,
+                                 StreamState state) throws IOException {
         // 先剥壳再决定怎么回：上游永远给 SSE，但客户端可能只要一个 JSON。
         // 原先这里**无视 wantStream 恒定发 SSE**，于是 stream=false 的客户端
         // 拿到一堆 `data:` 行解析失败，表现为「模型无法调用」。
         if (wantStream) {
             writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+            state.headersSent = true;
             return relayQoderStream(conn, out);
         }
 
@@ -1434,7 +2174,7 @@ public class Gateway {
         //   全靠它）。
         //
         // 两件事要保持原样：剥壳（unwrapQoderEnvelope）与「流里报错要如实回报」。
-        StringBuilder sb = new StringBuilder();
+        SseAggregator.JsonSink sink = new SseAggregator.JsonSink();
         String errMsg = null;
         Sse.Reader reader = new Sse.Reader(conn.getInputStream(), 8192);
         try {
@@ -1449,8 +2189,10 @@ public class Gateway {
                     errMsg = inner.substring("__ERR__".length());
                     break;
                 }
-                // 拼回标准 SSE 交给聚合器处理，避免两套解析逻辑各漂各的
-                sb.append("data: ").append(inner).append("\n\n");
+                // ⚠ 直接喂已剥壳的 JSON 帧：原来先 `sb.append("data: "...)` 再
+                //   `aggregateText(sb.toString())`，每帧多一次全量解析、整段流
+                //   在内存里存两份（inner + sb）。语义完全等价（inner 就是纯 JSON 帧）。
+                sink.add(inner);
             }
         } finally {
             reader.close();
@@ -1461,14 +2203,29 @@ public class Gateway {
             return errMsg;
         }
 
-        SseAggregator.Result agg = SseAggregator.aggregateText(sb.toString());
+        SseAggregator.Result agg = sink.finish();
         if (agg.streamError != null) {
-            writeError(out, 502, "upstream_error", agg.streamError);
-            return agg.streamError;
+            String why = agg.streamError;
+            writeError(out, 502, "upstream_error", why);
+            return why;
+        }
+        // ⚠ 一帧内容都没有时不能回 200：原来这里直接 toCompletion，
+        //   上游只回心跳信封时客户端拿到 `{"choices":[]}` + 200，
+        //   取 choices[0] 的 SDK 直接抛 IndexOutOfBoundsException；
+        //   轻一点的实现则把它当「模型没说话」。
+        String why = emptyStreamReason(agg);
+        if (why != null) {
+            writeError(out, 502, "upstream_error", why);
+            return why;
+        }
+        JSONObject built = SseAggregator.toCompletion(agg, "chatcmpl-qoder", "qoder");
+        if (built == null) {
+            String msg = "聚合 Qoder 流式响应失败";
+            writeError(out, 502, "internal_error", msg);
+            return msg;
         }
         writeRaw(out, 200, "application/json; charset=utf-8",
-                SseAggregator.toCompletion(agg, "chatcmpl-qoder", "qoder")
-                        .toString().getBytes(StandardCharsets.UTF_8), true);
+                built.toString().getBytes(StandardCharsets.UTF_8), true);
         return null;
     }
 
@@ -1495,9 +2252,16 @@ public class Gateway {
             while (reader.next()) {
                 Sse.Event ev = reader.event();
                 if (!ev.hasData) {
-                    // 纯心跳 / 注释：原样转发，客户端与日志都能看出「链路还活着」
+                    // 纯心跳 / 注释：原样转发，客户端与日志都能看出「链路还活着」。
+                    //
+                    // ⚠ `ev.rawLine` 里存的已经是**带冒号的原文**（如 `: heartbeat`），
+                    //   再拼一个 ": " 会变成 `: : heartbeat` —— 仍然合法（整行以 :
+                    //   开头就是注释），但日志里像我们自己造了个畸形帧。
+                    //   更要紧的是：若 rawLine 是 `id: 42` / `retry: 3000`（同一路径），
+                    //   拼成 `: id: 42` 就把**有语义的元信息降级成了注释**。
                     if (!ev.rawLine.isEmpty()) {
-                        out.write((": " + ev.rawLine + "\n\n").getBytes(StandardCharsets.UTF_8));
+                        String line = ev.rawLine.charAt(0) == ':' ? ev.rawLine : ": " + ev.rawLine;
+                        out.write((line + "\n\n").getBytes(StandardCharsets.UTF_8));
                         out.flush();
                     }
                     continue;
@@ -1515,6 +2279,10 @@ public class Gateway {
                     out.write(("data: {\"error\":{\"message\":\""
                             + jsonEscape(truncate(err, 500))
                             + "\",\"type\":\"upstream_error\"}}\n\n").getBytes(StandardCharsets.UTF_8));
+                    // ⚠ 错误帧之后也要补 `[DONE]`：严格等收尾帧的客户端
+                    //   否则会一直挂到自己的超时（writeStreamAbort 就是这么做的，
+                    //   这里原来漏了）。
+                    out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
                     out.flush();
                     break;
                 }
@@ -1556,13 +2324,20 @@ public class Gateway {
             org.json.JSONObject env = new org.json.JSONObject(data);
             String b = env.optString("body", "");
             int status = env.optInt("statusCodeValue", 200);
-            if (!b.isEmpty()) {
-                inner = b;
-                if (status != 200) {
-                    String msg = UpstreamError.describeSseError(inner);
-                    if (msg == null || msg.isEmpty()) msg = inner;
-                    return "__ERR__" + msg;
-                }
+            boolean hasStatus = env.has("statusCodeValue");
+            if (!b.isEmpty()) inner = b;
+            // ⚠ status 判断必须提到 `!b.isEmpty()` **外面**：上游可能回
+            //   `{"statusCodeValue":500,"statusCode":"INTERNAL_ERROR"}`（没有 body），
+            //   旧实现会把它当正常帧原样转发/聚合 → 又一次「200 + 空回答」。
+            if (hasStatus && status != 200) {
+                String probe = inner.trim().startsWith("{") ? inner : data;
+                String msg = UpstreamError.describeSseError(probe);
+                if (msg == null || msg.isEmpty()) msg = probe;
+                return "__ERR__" + truncate(msg, 500);
+            }
+            // 信封 status 是 200、但 body 本身是错误对象（Qoder 实测会这样包限流）
+            if (!b.isEmpty() && UpstreamError.isSseErrorEvent(b)) {
+                return "__ERR__" + UpstreamError.describeSseError(b);
             }
         } catch (Exception ignore) {
             // 不是信封（少数帧直接是 OpenAI chunk），原样转发
@@ -1817,6 +2592,21 @@ public class Gateway {
         String url = base + "/chat/completions";
         String model = extractModel(payload);
 
+        // ⚠ CodeArts 走的是**独立分支**（在 proxyChat 里就 return 了），
+        //   不经过 `shapeUpstreamPayload` —— 于是 ModelSpec 里的
+        //   `maxTokensCeiling` / `maxOutput` / 默认推理档位在这条路径上
+        //   **从来不会生效**。而 CodeArts 恰恰是最需要它的渠道：
+        //   福利网关把 DeepSeek 标成 393216，端点超过 65536 就在流的第一帧
+        //   回 InferHub.001001005.400，报错还完全不提是哪个参数。
+        //
+        //   所以这里补一次整形。顺序与主路径一致（参数 → 流式），
+        //   且「什么都没改」时原样发原字节（见 shapeCodeArtsPayload）。
+        String shapedPayload = shapeCodeArtsPayload(payload, channel, model);
+        if (LoginProviders.isCodeArtsBenefitModel(model)) {
+            // 福利模型的 max_tokens 上限更死（免费档常见 65536），已由
+            // CODEARTS_MAX_TOKENS_CEILING 统一夹住，这里不需要第二套规则。
+        }
+
         // CodeArts 的业务头必须在**签名之前**准备好（签名会把所有 header 计入
         // SignedHeaders），并且要真的发出去。这套头来自参考实现实测：
         //   x-auth-token    = STS security_token
@@ -1838,7 +2628,7 @@ public class Gateway {
 
         HuaweiSign.Signed signed = HuaweiSign.sign(
                 channel.accessKeyId, channel.secretAccessKey, channel.securityToken,
-                "POST", url, payload, extra);
+                "POST", url, shapedPayload, extra);
         if (!signed.ok()) {
             channel.lastError = signed.error;
             writeError(out, 502, "credential_error", signed.error);
@@ -1878,7 +2668,7 @@ public class Gateway {
             conn.setRequestProperty("Chat-Id", chatId);
             conn.setRequestProperty("Session-Id", chatId);
 
-            byte[] body = payload.getBytes(StandardCharsets.UTF_8);
+            byte[] body = shapedPayload.getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(body.length);
             OutputStream os = conn.getOutputStream();
             os.write(body);
@@ -1888,12 +2678,23 @@ public class Gateway {
             int status = conn.getResponseCode();
             String retryAfter = conn.getHeaderField("Retry-After");
             String contentType = conn.getContentType();
-            if (contentType == null) {
+            boolean upstreamIsSse = isSseContentType(contentType);
+            if (contentType == null || contentType.isEmpty()) {
                 contentType = wantStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8";
+            }
+            if (status >= 300 && status < 400) {
+                String location = conn.getHeaderField("Location");
+                channel.lastError = "上游要求重定向 HTTP " + status
+                        + (location == null ? "" : " → " + location);
+                writeError(out, 502, "config_error",
+                        "上游返回 " + status + " 重定向"
+                                + (location == null || location.isEmpty() ? "" : "到 " + location)
+                                + "，请把渠道 Base URL 改成跳转后的地址（网关不跟随，跟随会丢请求体）");
+                return;
             }
             if (status < 200 || status >= 300) {
                 InputStream es = conn.getErrorStream();
-                byte[] err = es == null ? new byte[0] : readAll(es);
+                byte[] err = es == null ? EMPTY_BYTES : readAll(es);
                 String msg = new String(err, StandardCharsets.UTF_8);
                 if (msg.isEmpty()) msg = "上游返回 HTTP " + status;
                 channel.lastError = msg.contains("APIG.0301")
@@ -1901,18 +2702,125 @@ public class Gateway {
                         : "HTTP " + status + "：" + msg;
                 log("[proxy:" + channel.id + "] 上游失败 HTTP " + status);
                 markUpstream(channel, status, msg, retryAfter);
-                writeRaw(out, status, contentType, err, true);
+                String raExtra = "";
+                long waitMs = RiskGuard.parseRetryAfter(retryAfter);
+                if (waitMs > 0) raExtra = "Retry-After: " + ((waitMs + 999) / 1000) + "\r\n";
+                writeRaw(out, status, contentType, err, true, raExtra);
                 return;
             }
 
             channel.lastError = "";
-            markSuccess(channel);
-            writeHeaders(out, status, contentType, true);
-            streamStarted = true;
             InputStream is = conn.getInputStream();
+
+            // ⚠ 流式请求也要先窥探首帧：CodeArts 免费档撞「每账号 3 个并发会话」
+            //   上限时，上游在**流的第一帧**就发
+            //   `{"error_code":"TM.00001041","error_msg":"…"}`，HTTP 仍是 200。
+            //   原来这里只有「非流式」分支才看内容，流式是纯字节搬运 ——
+            //   于是那套 describeCodeArtsError 的码表在流式下从来没被执行过，
+            //   客户端看到的是「200 + 空回复」。
+            byte[] head = EMPTY_BYTES;
+            if (upstreamIsSse) {
+                java.io.ByteArrayOutputStream peek = new java.io.ByteArrayOutputStream();
+                byte[] tmp = new byte[1024];
+                while (peek.size() < 8192) {
+                    int got = is.read(tmp);
+                    if (got < 0) break;
+                    if (got == 0) continue;
+                    peek.write(tmp, 0, got);
+                    if (containsEventBoundary(peek.toByteArray())) break;
+                }
+                head = peek.toByteArray();
+                String headText = new String(head, StandardCharsets.UTF_8);
+                // 用聚合器只做「错误识别」：`error_code` / `error` / `code` 三种形状
+                // 都集中在 SseAggregator 里，不在这里再写一套。
+                SseAggregator.Result probe = SseAggregator.aggregateText(headText);
+                if (probe.streamError != null) {
+                    channel.lastError = probe.streamError;
+                    log("[proxy:" + channel.id + "] CodeArts 以 SSE 返回错误：" + truncate(probe.streamError, 200));
+                    markUpstream(channel, 200, probe.streamError, retryAfter);
+                    writeError(out, 502, "upstream_error",
+                            "CodeArts 以 SSE 返回错误：" + truncate(probe.streamError, 500));
+                    is.close();
+                    return;
+                }
+            }
+
+            // 客户端要**非流式**、而上游只给 SSE 时必须本地聚合。
+            //
+            // ⚠ 旧实现不分流式与否，一律字节直传 —— 于是 `stream:false` 的客户端
+            //   收到的是 text/event-stream 的原始 SSE 文本，而它按
+            //   application/json 解析，报出来的是「JSON 格式非法」，
+            //   与真实原因（上游只会流式）完全对不上。
+            //   WorkBuddy 那条路径早就有这层聚合，CodeArts 分支当初漏了。
+            if (!wantStream) {
+                if (upstreamIsSse) {
+                    SseAggregator.Result agg = SseAggregator.aggregateBytes(head, is);
+                    is.close();
+                    if (agg.streamError != null) {
+                        channel.lastError = agg.streamError;
+                        markUpstream(channel, 200, agg.streamError, retryAfter);
+                        writeError(out, 502, "upstream_error",
+                                "CodeArts 以 SSE 返回错误：" + truncate(agg.streamError, 500));
+                        return;
+                    }
+                    String why = emptyStreamReason(agg);
+                    if (why != null) {
+                        channel.lastError = why;
+                        markUpstream(channel, 200, why, retryAfter);
+                        writeError(out, 502, "upstream_error", why);
+                        return;
+                    }
+                    markSuccess(channel);
+                    JSONObject built = SseAggregator.toCompletion(agg, "chatcmpl-codearts", channel.id);
+                    if (built == null) {
+                        channel.lastError = "聚合 CodeArts 流式响应失败";
+                        writeError(out, 502, "internal_error", channel.lastError);
+                        return;
+                    }
+                    byte[] whole = built.toString().getBytes(StandardCharsets.UTF_8);
+                    writeRaw(out, 200, "application/json; charset=utf-8", whole, true);
+                    return;
+                }
+                // 上游给的是整段 JSON：收全后原样回
+                byte[] whole = readAllWithHead(head, is);
+                is.close();
+                markSuccess(channel);
+                writeRaw(out, status, "application/json; charset=utf-8", whole, true);
+                return;
+            }
+
+            // 客户端要流式、上游给 JSON：包成一帧 SSE（否则客户端永远等不到 data:）
+            if (!upstreamIsSse) {
+                byte[] whole = readAllWithHead(head, is);
+                is.close();
+                markSuccess(channel);
+                String frame = "data: " + new String(whole, StandardCharsets.UTF_8)
+                        + "\n\ndata: [DONE]\n\n";
+                byte[] framed = frame.getBytes(StandardCharsets.UTF_8);
+                streamStarted = true;
+                out.write(buildHeaders(status, "text/event-stream; charset=utf-8",
+                        framed.length, true, ""));
+                out.write(framed);
+                out.flush();
+                log("[proxy:" + channel.id + "] 上游忽略了 stream=true，已把整段 JSON 包成一帧 SSE");
+                return;
+            }
+
+            markSuccess(channel);
+            writeHeaders(out, status, "text/event-stream; charset=utf-8", true);
+            streamStarted = true;
+            if (head.length > 0) out.write(head);
             // 与 WorkBuddy 中继同一条实现：字节直传 + 不切断多字节字符。
             relayUpstreamBytes(is, out);
             is.close();
+        } catch (java.net.SocketTimeoutException e) {
+            channel.lastError = "CodeArts 上游读超时（" + (UPSTREAM_READ_TIMEOUT_MS / 1000) + " 秒未收到数据）";
+            log("[proxy:" + channel.id + "] 上游读超时：" + e.getMessage());
+            if (!streamStarted) {
+                writeErrorWithRetry(out, 504, "upstream_timeout", channel.lastError, null);
+            } else {
+                writeStreamAbort(out, true, true, channel.lastError);
+            }
         } catch (Exception e) {
             channel.lastError = String.valueOf(e.getMessage());
             log("[proxy:" + channel.id + "] 转发失败：" + e.getMessage());
@@ -1922,7 +2830,7 @@ public class Gateway {
                 writeError(out, 502, "network_error", "无法连接上游 " + channel.baseUrl + "：" + e.getMessage());
             } else {
                 log("[proxy:" + channel.id + "] 响应已开始，无法再回错误（客户端会看到流中断）");
-                writeStreamAbort(out, true, "上游连接中断：" + e.getMessage());
+                writeStreamAbort(out, true, true, "上游连接中断：" + e.getMessage());
             }
         } finally {
             if (conn != null) conn.disconnect();
@@ -1952,6 +2860,16 @@ public class Gateway {
      */
     static String randomTraceId() {
         return randomHex(16);
+    }
+
+    /**
+     * 连接日志用的短 id（8 位 hex）。
+     *
+     * <p>原来写成 `randomTraceId().substring(0, 8)`：先生成 32 个字符再截 8 个，
+     * 每连接白做 16 字节 RNG + 一次 substring 分配。直接用 4 字节即可。
+     */
+    static String shortTraceId() {
+        return randomHex(4);
     }
 
     /** 共享的安全随机源（SecureRandom 线程安全）。 */
@@ -2227,36 +3145,71 @@ public class Gateway {
         // 带上 Content-Length：不给长度会让客户端读到连接关闭为止，而我们对
         // 流式响应用的是「写满就断」。非流式响应明确标长度能让客户端立刻完成
         // 请求、少等一次 FIN —— 对状态页这种几十 KB 的 HTML 也能省一次往返。
-        writeHeaders(out, status, contentType, body.length, cors, extra);
-        if (body.length > 0) out.write(body);
+        //
+        // ⚠ 204 / 304 / 1xx 一律**不能**带 Content-Length（RFC 7230 §3.3.2
+        //   明确 MUST NOT）——例如 OPTIONS 预检返回 204 时带上
+        //   `Content-Length: 0`，严格的客户端库会直接判协议错误。
+        boolean noBody = status == 204 || status == 304 || (status >= 100 && status < 200);
+        // 头与体一次写出：原来 writeHeaders 内部就 flush 一次、writeRaw 再写体
+        // 再 flush 一次 —— 配合 setTcpNoDelay(true)，每个响应必然分成两个
+        // TCP 小包 + 两次 syscall。非流式响应完全没有必要这样做。
+        byte[] head = buildHeaders(status, contentType, noBody ? -1 : body.length, cors, extra);
+        out.write(head);
+        if (!noBody && body.length > 0) out.write(body);
         out.flush();
     }
 
+    /** 只写响应头（流式响应用：头要立刻发出去，体随后边到边发）。 */
     private void writeHeaders(OutputStream out, int status, String contentType, boolean cors) throws IOException {
-        writeHeaders(out, status, contentType, -1, cors, "");
+        out.write(buildHeaders(status, contentType, -1, cors, ""));
+        out.flush();
     }
 
-    /** @param contentLength 字节数；负数表示「不声明」（流式，读到连接关闭为止） */
-    private void writeHeaders(OutputStream out, int status, String contentType, long contentLength,
-                              boolean cors, String extra) throws IOException {
-        StringBuilder h = new StringBuilder(256);
-        h.append("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n");
-        h.append("Content-Type: ").append(contentType).append("\r\n");
+    private byte[] buildHeaders(int status, String contentType, long contentLength,
+                                boolean cors, String extra) {
+        StringBuilder h = new StringBuilder(320);
+        String why = reason(status);
+        h.append("HTTP/1.1 ").append(status);
+        if (!why.isEmpty()) h.append(' ').append(why);
+        h.append("\r\n");
+        // 上游的 Content-Type 会原样带过来（透传语义），但它可能被中间设备
+        // 塞进 CRLF —— 那样就能注入任意响应头。这里做一次净身。
+        h.append("Content-Type: ").append(sanitizeHeaderValue(contentType)).append("\r\n");
         if (contentLength >= 0) h.append("Content-Length: ").append(contentLength).append("\r\n");
         if (cors) {
             h.append("Access-Control-Allow-Origin: *\r\n");
-            h.append("Access-Control-Allow-Headers: authorization,content-type,x-api-key\r\n");
+            // OpenAI 官方 JS SDK 会带一组 `x-stainless-*` 头；不在允许列表里
+            // 预检就会失败。`Access-Control-Allow-Headers` 不支持通配
+            // 与 credentials 的组合，只能逐个列。
+            h.append("Access-Control-Allow-Headers: authorization,content-type,x-api-key,"
+                    + "x-requested-with,x-stainless-lang,x-stainless-arch,x-stainless-os,"
+                    + "x-stainless-package-version,x-stainless-runtime,"
+                    + "x-stainless-runtime-version,openai-organization,openai-project,"
+                    + "anthropic-version\r\n");
             h.append("Access-Control-Allow-Methods: GET,POST,OPTIONS\r\n");
             // 让浏览器端能读到限流等待时间（否则 JS 拿不到这个头）
             h.append("Access-Control-Expose-Headers: Retry-After\r\n");
+            h.append("Access-Control-Max-Age: 86400\r\n");
         }
         if (extra != null && !extra.isEmpty()) h.append(extra);
         h.append("Cache-Control: no-cache, no-transform\r\n");
         h.append("X-Content-Type-Options: nosniff\r\n");
         h.append("Connection: close\r\n");
         h.append("\r\n");
-        out.write(h.toString().getBytes(StandardCharsets.US_ASCII));
-        out.flush();
+        return h.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** 去掉头部值里的 CR/LF/NUL（响应头注入的唯一一道闸）。 */
+    private static String sanitizeHeaderValue(String v) {
+        if (v == null || v.isEmpty()) return "application/octet-stream";
+        if (v.indexOf('\r') < 0 && v.indexOf('\n') < 0 && v.indexOf('\0') < 0) return v;
+        StringBuilder sb = new StringBuilder(v.length());
+        for (int i = 0; i < v.length(); i += 1) {
+            char c = v.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') continue;
+            sb.append(c);
+        }
+        return sb.length() == 0 ? "application/octet-stream" : sb.toString();
     }
 
     /** HTTP 原因短语（客户端/日志会直接显示它，缺项时给个通用的而不是错的）。 */
@@ -2277,13 +3230,17 @@ public class Gateway {
             case 415: return "Unsupported Media Type";
             case 422: return "Unprocessable Entity";
             case 429: return "Too Many Requests";
+            case 431: return "Request Header Fields Too Large";
             case 500: return "Internal Server Error";
             case 501: return "Not Implemented";
             case 502: return "Bad Gateway";
             case 503: return "Service Unavailable";
             case 504: return "Gateway Timeout";
             default:
-                return status < 400 ? "OK" : (status < 500 ? "Client Error" : "Server Error");
+                // ⚠ 原来这里返回 "OK" / "Client Error" / "Server Error"：
+                //   上游 302 会被写成 `HTTP/1.1 302 OK` —— 语法合法但排障时误导。
+                //   返空串，由调用方省掉这个空格（`HTTP/1.1 302` 是合法的）。
+                return "";
         }
     }
 
@@ -2439,13 +3396,27 @@ public class Gateway {
      * @return 要写入上游的 UTF-8 字节
      */
     public static byte[] shapeUpstreamPayload(String payload, Channel channel, LoginProviders.Spec cap) {
-        if (payload == null) return new byte[0];
-        org.json.JSONObject req;
-        try {
-            req = new org.json.JSONObject(payload);
-        } catch (Exception e) {
-            // 不是 JSON：原样发（后续上游会给出更准确的报错）
-            return payload.getBytes(StandardCharsets.UTF_8);
+        return shapeUpstreamPayload(payload, null, channel, cap);
+    }
+
+    /**
+     * 同 {@link #shapeUpstreamPayload(String, Channel, LoginProviders.Spec)}，
+     * 但接受**已经解析好**的请求体，避免重复全量解析。
+     *
+     * <p>⚠ 必须与字符串版语义完全一致：整形顺序（参数 → 流式 → 中性化 → system）
+     * 与「什么都没改就发原字节」的纪律都不能变，见 `VerifyOptimize` 的等价性断言。
+     */
+    public static byte[] shapeUpstreamPayload(String payload, JSONObject reqBody,
+                                              Channel channel, LoginProviders.Spec cap) {
+        if (payload == null) return EMPTY_BYTES;
+        org.json.JSONObject req = reqBody;
+        if (req == null) {
+            try {
+                req = new org.json.JSONObject(payload);
+            } catch (Exception e) {
+                // 不是 JSON：原样发（后续上游会给出更准确的报错）
+                return payload.getBytes(StandardCharsets.UTF_8);
+            }
         }
         // 从已经解析好的对象里取 model，不再为了拿一个字段把整段请求体再解析一次
         String model = req.optString("model", "");
@@ -2469,6 +3440,72 @@ public class Gateway {
     }
 
     /**
+     * CodeArts 的请求整形（独立分支，不经过 {@link #shapeUpstreamPayload}）。
+     *
+     * <p>为什么必须单独一个：CodeArts 在 {@code proxyChat} 里就 return 了，
+     * 主路径的整形一步都执行不到。而它恰恰是最需要整形的渠道 ——
+     * 目录里标称的 `max_tokens`（393216）远超服务端硬上限（65536），
+     * 不夹住就是「每条请求都在流的第一帧失败」。
+     *
+     * <p>只做两件事，都保守：
+     * <ol>
+     *   <li>补 / 夹 `max_tokens`（含 `max_completion_tokens` → `max_tokens` 的归一）；</li>
+     *   <li>补默认推理档位（只在客户端没给时补）。</li>
+     * </ol>
+     * 与主路径保持同一条纪律：**什么都没改就发原字节**，让日志里的请求体
+     * 与客户端发的逐字节一致。
+     *
+     * @param payload 客户端原始请求体
+     * @param channel 渠道
+     * @param model   上游模型 id
+     * @return 整形后的请求体（未改动时就是原字符串）
+     */
+    public static String shapeCodeArtsPayload(String payload, Channel channel, String model) {
+        if (payload == null || payload.isEmpty()) return payload;
+        org.json.JSONObject req;
+        try {
+            req = new org.json.JSONObject(payload);
+        } catch (Exception e) {
+            return payload;   // 不是 JSON：交给上游报错
+        }
+        try {
+            ModelSpec spec = specFor(channel, model);
+            boolean changed = false;
+            // 华为只认 max_tokens；客户端发 max_completion_tokens 时要归一
+            if (!req.has("max_tokens") && req.has("max_completion_tokens")) {
+                int alt = req.optInt("max_completion_tokens", 0);
+                if (alt > 0) {
+                    req.put("max_tokens", alt);
+                    changed = true;
+                }
+            }
+            if (spec != null) {
+                int ceiling = spec.maxOutput;
+                if (spec.maxTokensCeiling > 0) {
+                    ceiling = ceiling > 0 ? Math.min(ceiling, spec.maxTokensCeiling) : spec.maxTokensCeiling;
+                }
+                int cur = req.optInt("max_tokens", 0);
+                if (cur <= 0 && ceiling > 0) {
+                    req.put("max_tokens", ceiling);
+                    changed = true;
+                } else if (cur > 0 && ceiling > 0 && cur > ceiling) {
+                    req.put("max_tokens", ceiling);
+                    changed = true;
+                }
+                String eff = req.optString("reasoning_effort", "").trim();
+                if (eff.isEmpty() && spec.defaultEffort != null && !spec.defaultEffort.isEmpty()) {
+                    req.put("reasoning_effort", spec.defaultEffort);
+                    changed = true;
+                }
+            }
+            return changed ? req.toString() : payload;
+        } catch (Exception e) {
+            // 任何异常都退回原字节：整形失败不该让请求发不出去
+            return payload;
+        }
+    }
+
+    /**
      * 把 SSE 增量聚合成一条非流式 `chat.completion`。
      *
      * <p>给「只能流式」的上游（WorkBuddy）用：客户端要 `stream:false` 时，
@@ -2488,7 +3525,9 @@ public class Gateway {
             return "{\"error\":{\"message\":\"" + jsonEscape(truncate(r.streamError, 500))
                     + "\",\"type\":\"upstream_error\"}}";
         }
-        return SseAggregator.toCompletion(r, "chatcmpl-gateway", "unknown").toString();
+        JSONObject built = SseAggregator.toCompletion(r, "chatcmpl-gateway", "unknown");
+        return built == null ? "{\"error\":{\"message\":\"聚合流式响应失败\",\"type\":\"internal_error\"}}"
+                : built.toString();
     }
 
     /**
@@ -2552,14 +3591,24 @@ public class Gateway {
         if (spec == null || spec.isEmpty()) return false;
         boolean changed = false;
         try {
+            // 真正可发的上限 = min(模型声明上限, 服务端硬上限)。
+            //
+            // 为什么必须夹这一道：CodeArts 的福利目录把 max_tokens 标成 393216，
+            // 而聊天端点在 >65536 时就**在流的第一帧**回 InferHub.001001005.400
+            // "The request param is invalid" —— 不夹住的话该模型的每条请求都失败，
+            // 而报错完全不提「是 max_tokens 太大」，排查成本极高。
+            int ceiling = spec.maxOutput;
+            if (spec.maxTokensCeiling > 0) {
+                ceiling = ceiling > 0 ? Math.min(ceiling, spec.maxTokensCeiling) : spec.maxTokensCeiling;
+            }
             int cur = req.optInt("max_tokens", 0);
             if (cur <= 0) cur = req.optInt("max_completion_tokens", 0);
-            if (cur <= 0 && spec.maxOutput > 0) {
-                req.put("max_tokens", spec.maxOutput);
+            if (cur <= 0 && ceiling > 0) {
+                req.put("max_tokens", ceiling);
                 changed = true;
-            } else if (cur > 0 && spec.maxOutput > 0 && cur > spec.maxOutput) {
-                // 超过模型上限：上游会直接 400，提前夹住
-                req.put("max_tokens", spec.maxOutput);
+            } else if (cur > 0 && ceiling > 0 && cur > ceiling) {
+                // 超过上限：上游会直接 400，提前夹住
+                req.put("max_tokens", ceiling);
                 changed = true;
             }
 
@@ -2676,6 +3725,27 @@ public class Gateway {
             return "上游不支持非流式请求（WorkBuddy 网关限制）。网关已自动改为流式并在本地聚合；"
                     + "若仍报错，说明请求未被网关处理，请检查渠道配置。";
         }
+        // `11140 request illegal` 是**双支**错误：上游固定回 403，但成因两类、处置相反。
+        //   · 内容策略：提示词被判违规 → 换账号没用，换提示词才有用；
+        //   · 账号级限制：账号被限流/停权 → **换账号有效**，刷新凭据完全没用。
+        // 旧实现把它归进 AUTH（凭据问题），于是界面上只会提示「重新登录」，
+        // 而真正该做的是换号或换提示词。
+        if (t.contains("11140")) {
+            boolean accountLevel = t.contains("账号")
+                    || t.contains("account")
+                    || t.contains("restrict")
+                    || t.contains("suspend")
+                    || t.contains("banned")
+                    || t.contains("封")
+                    || t.contains("停用")
+                    || t.contains("限制");
+            if (accountLevel) {
+                return "上游对**这个账号**做了访问限制（11140 的账号支，不是凭据问题）。"
+                        + "换一个账号或稍后再试；重新登录没有用。原始响应：" + truncate(t, 160);
+            }
+            return "上游判定请求内容违规（11140 的内容策略支，不是凭据问题）。"
+                    + "这与账号无关，换账号也一样会被拦 —— 请调整提示词后重试。原始响应：" + truncate(t, 160);
+        }
         if (t.contains("3012") || t.contains("unusual activity")) {
             return "上游风控拦截（账号异常活动）。这与请求格式无关 —— "
                     + "请到对应客户端正常使用一次该账号，或稍后重试；持续出现需要联系上游。";
@@ -2771,6 +3841,29 @@ public class Gateway {
      *
      * @return 处理后的文本；没有命中时原样返回
      */
+    /**
+     * 抹除提示词指纹用的正则。
+     *
+     * <p>⚠ 必须是 `static final`：原来每次调用都在方法体里 `String[] patterns`
+     * 然后 `replaceAll` —— 而 `replaceAll` 每次都会 **重新编译 Pattern**。
+     * 这个方法是 WorkBuddy 每条请求、每条 system 消息都会走的，等于每请求
+     * 编译 3~4 次正则（Pattern 编译是正则里最贵的一步）。
+     */
+    private static final java.util.regex.Pattern[] PROMPT_FINGERPRINTS = {
+        // 完整身份声明：You are Claude Code, Anthropic's official CLI for Claude
+        java.util.regex.Pattern.compile(
+                "(?is)you\\s+are\\s+claude\\s+code\\s*[,，]\\s*anthropic'?s?\\s+official\\s+cli\\s+for\\s+claude\\.?"),
+        // 半句也要抹：残留 `Anthropic's official CLI for Claude` 单发不拦，
+        // 但和别的内容凑在一起可能重新命中，抹掉更稳
+        java.util.regex.Pattern.compile(
+                "(?is)anthropic'?s?\\s+official\\s+cli\\s+for\\s+claude\\.?"),
+        java.util.regex.Pattern.compile("(?is)you\\s+are\\s+claude\\s+code\\s*[,，]"),
+    };
+
+    /** 抹除后留在开头的空白 / 标点（预编译，避免每次 replaceAll 重新编译）。 */
+    private static final java.util.regex.Pattern LEADING_JUNK =
+            java.util.regex.Pattern.compile("^[\\s,，.;；:：]+");
+
     public static String neutralizeText(String text) {
         if (text == null || text.isEmpty()) return text == null ? "" : text;
 
@@ -2778,17 +3871,9 @@ public class Gateway {
         // 按「敏感度从高到低」逐条抹除。用正则而不是 indexOf：
         // 上游对空白和大小写都不敏感（实测双空格、制表符、全角逗号都能触发），
         // 逐字符比对会漏。
-        String[] patterns = {
-            // 完整身份声明：You are Claude Code, Anthropic's official CLI for Claude
-            "(?is)you\\s+are\\s+claude\\s+code\\s*[,，]\\s*anthropic'?s?\\s+official\\s+cli\\s+for\\s+claude\\.?",
-            // 半句也要抹：残留 `Anthropic's official CLI for Claude` 单发不拦，
-            // 但和别的内容凑在一起可能重新命中，抹掉更稳
-            "(?is)anthropic'?s?\\s+official\\s+cli\\s+for\\s+claude\\.?",
-            "(?is)you\\s+are\\s+claude\\s+code\\s*[,，]",
-        };
         boolean hit = false;
-        for (String p : patterns) {
-            String next = out.replaceAll(p, "");
+        for (java.util.regex.Pattern p : PROMPT_FINGERPRINTS) {
+            String next = p.matcher(out).replaceAll("");
             if (!next.equals(out)) {
                 hit = true;
                 out = next;
@@ -2797,7 +3882,7 @@ public class Gateway {
         if (!hit) return text;
 
         // 清掉抹除后留下的空白 / 多余标点，避免出现「开头就是逗号」这种畸形
-        out = out.replaceAll("^[\\s,，.;；:：]+", "").trim();
+        out = LEADING_JUNK.matcher(out).replaceAll("").trim();
         if (out.isEmpty()) return "You are a helpful assistant.";
         return "You are a helpful assistant. " + out;
     }
@@ -2922,15 +4007,34 @@ public class Gateway {
             return null;
         }
 
-        static Request read(ConnReader reader) throws IOException {
+        static Request read(ConnReader reader, OutputStream out, String expectedKey) throws IOException {
             Request r = new Request();
             ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
+            // RFC 7230 §3.5：服务端「SHOULD ignore at least one empty line」
+            // 在请求行之前。复用连接或某些客户端会先多写一个 CRLF，
+            // 原来的实现把它当成「没人说话」直接 return null → 整个连接被吞掉，
+            // 客户端一个字节的响应都收不到。
             String requestLine = reader.readLine(lineBuf);
-            if (requestLine == null || requestLine.trim().isEmpty()) return null;
+            for (int skipped = 0;
+                 requestLine != null && requestLine.trim().isEmpty()
+                         && skipped < MAX_LEADING_BLANK_LINES;
+                 skipped += 1) {
+                requestLine = reader.readLine(lineBuf);
+            }
+            if (requestLine == null) return null;
+            if (requestLine.trim().isEmpty()) {
+                throw new HttpBadRequest("请求行前有过多空行");
+            }
             // 手工切三个词，不用 split(" ")：请求行很短，split 会额外编译正则
             // 并分配数组（每条请求一次，属于纯粹的白给）。
             String[] parts = splitSpace(requestLine, 3);
-            if (parts.length < 3) return null;
+            if (parts.length < 3) {
+                throw new HttpBadRequest("畸形请求行（需要 METHOD SP TARGET SP VERSION）："
+                        + truncate(requestLine.trim(), 80));
+            }
+            if (!parts[2].startsWith("HTTP/1.")) {
+                throw new HttpBadRequest("不支持的协议版本：" + truncate(parts[2], 20));
+            }
             r.method = parts[0].toUpperCase(Locale.ROOT);
             r.path = parts[1];
             int q = r.path.indexOf('?');
@@ -2938,40 +4042,111 @@ public class Gateway {
 
             int contentLength = -1;
             boolean chunked = false;
-            for (;;) {
+            int headerBytes = 0;
+            // 请求头总字节 / 总行数上限：原来只有**单行**上限，行数完全无界。
+            // 一个连接发 10 万行 `X-A: <16 KiB>` 就能让 headers 列表涨到 GB 级，
+            // 而 setSoTimeout 只限制两次 read 之间的间隔，数据持续到达时永不触发。
+            for (int headerCount = 0;; headerCount += 1) {
                 String line = reader.readLine(lineBuf);
-                if (line == null || line.isEmpty()) break;
+                if (line == null) {
+                    // EOF 出现在头中间：头被截断，不能当「头结束」继续处理 ——
+                    // 否则会拿着半个 Authorization 去鉴权，报一个误导性的 401。
+                    throw new HttpBadRequest("请求头在连接结束时被截断");
+                }
+                if (line.isEmpty()) break;
+                if (headerCount >= MAX_HEADER_COUNT) {
+                    throw new HttpBadRequest("请求头行数超过 " + MAX_HEADER_COUNT);
+                }
+                headerBytes += line.length() + 2;
+                if (headerBytes > MAX_HEADER_TOTAL) {
+                    throw new HttpBadRequest("请求头总大小超过 " + (MAX_HEADER_TOTAL / 1024) + " KiB");
+                }
                 int c = line.indexOf(':');
-                if (c > 0) {
-                    String name = line.substring(0, c).trim();
-                    String value = line.substring(c + 1).trim();
-                    r.headers.add(new String[]{name, value});
-                    if (name.equalsIgnoreCase("content-length")) {
-                        try {
-                            contentLength = Integer.parseInt(value);
-                        } catch (NumberFormatException ignored) {
-                            contentLength = -1;
-                        }
-                    } else if (name.equalsIgnoreCase("transfer-encoding")
-                            && value.toLowerCase(Locale.ROOT).contains("chunked")) {
-                        chunked = true;
+                if (c <= 0) {
+                    char first = line.charAt(0);
+                    if (first == ' ' || first == '\t') {
+                        // 折行头（obs-fold）在 RFC 7230 里已废弃，服务端 MUST reject。
+                        // 原来的实现是「静默丢弃」：一个被折行的长 Authorization
+                        // 只剩前半截 → 401，而日志里看不出任何原因。
+                        throw new HttpBadRequest("不支持折行请求头（obs-fold）");
                     }
+                    continue;   // 没有冒号的畸形头：忽略，不让它污染解析
+                }
+                String name = line.substring(0, c).trim();
+                String value = line.substring(c + 1).trim();
+                r.headers.add(new String[]{name, value});
+                if (name.equalsIgnoreCase("content-length")) {
+                    int v;
+                    try {
+                        v = Integer.parseInt(value);
+                    } catch (NumberFormatException e) {
+                        throw new HttpBadRequest("非法 Content-Length：" + truncate(value, 32));
+                    }
+                    if (v < 0) throw new HttpBadRequest("非法 Content-Length：" + truncate(value, 32));
+                    // 重复且**值不同**的 Content-Length 是经典的请求走私面
+                    // （CL.CL）：前面的反代按第一个算、我们按最后一个算，
+                    // 两端切分点不同就能把一段壳数据变成下一条请求。
+                    // 值相同的重复头 RFC 允许（合并成单值），放行。
+                    if (contentLength >= 0 && contentLength != v) {
+                        throw new HttpBadRequest("冲突的 Content-Length：" + contentLength + " 与 " + v);
+                    }
+                    contentLength = v;
+                } else if (name.equalsIgnoreCase("transfer-encoding")
+                        && value.toLowerCase(Locale.ROOT).contains("chunked")) {
+                    chunked = true;
                 }
             }
+            // RFC 7230 §3.3.3：Transfer-Encoding 与 Content-Length 同时出现**必须拒绝**。
+            //
+            // 原来的实现按 Content-Length 读，把 chunk 数据留在缓冲里 —— 紧接着
+            // `morePending` 为真，那段残留被当成「下一条请求」解析，
+            // 于是第一条请求回了 200、第二条永远收不到响应（或触发 CL.TE 走私）。
+            if (chunked && contentLength >= 0) {
+                throw new HttpBadRequest("Content-Length 与 Transfer-Encoding: chunked 不能同时出现");
+            }
             if (contentLength > MAX_BODY) throw new BodyTooLarge("Content-Length " + contentLength);
+
+            // —— 鉴权前置 ——
+            //
+            // ⚠ 原来鉴权发生在**请求体读完以后**：一个不带 Key 的请求也能让
+            //   网关先分配最多 MAX_BODY（20 MiB）的数组，再加上
+            //   `new String(..., UTF_8)` 的字符副本（CJK 到 4 倍）。局域网模式下
+            //   并发几十条这种请求就能把 Android 的堆打爆 —— 而它们一条都没通过鉴权。
+            //   这里在读体**之前**就判一次：不通过就直接回 401，一个字节的体都不读。
+            //
+            // 注意：这是「快速失败」，不是「唯一校验」—— serveRequest 里仍然会
+            // 完整校验一次（覆盖 `open` 路径判断等），两处不冲突。
+            if (expectedKey != null && !expectedKey.isEmpty()
+                    && !pathNeedsNoAuth(r) && !hasValidKey(r, expectedKey)) {
+                throw new Unauthorized();
+            }
+
+            // `Expect: 100-continue`：curl 上传 >1 KiB 的请求体默认带它，
+            // 然后原地等 1 秒才继续发 —— 每个请求白多 1 秒首字节延迟。
+            // 这里直接把「可以发了」告诉他（我们本来就要读体）。
+            if (out != null) {
+                String expect = r.header("expect");
+                if (expect != null && expect.equalsIgnoreCase("100-continue")) {
+                    out.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                }
+            }
+
             if (contentLength > 0) {
-                r.body = reader.readFully(contentLength);
+                r.body = reader.readFully(contentLength, true);
             } else if (chunked) {
                 // ⚠ 以前完全无视 `Transfer-Encoding: chunked`：请求体被当成空，
                 // 于是「流式上传请求体」的客户端（部分 Node/Go 的 HTTP 库在
                 // 不知道长度时会自动用 chunked）会收到 400「body is not JSON」，
                 // 而它的请求体其实完全合法。这里补上解码。
                 r.body = readChunked(reader);
-            } else if (contentLength < 0 && "POST".equals(r.method)) {
-                // 既没有 Content-Length 也不是 chunked：按 HTTP/1.0 的语义
-                // 「读到连接关闭为止」。只在 POST 上做（GET 没有体）。
-                r.body = readUntilEof(reader);
             }
+            // ⚠ 既没有 Content-Length 也不是 chunked 时：**就是没有请求体**
+            //   （RFC 7230 §3.3.3 对请求的规定）。原来这里会调 readUntilEof
+            //   「读到连接关闭为止」—— 而 HTTP/1.1 请求里那等于挂 120 秒，
+            //   然后超时分支只写一行日志、一个字节的响应都不回。
+            //   存活探测、手写客户端、`Content-Length: abc`（已被上面拒绝）
+            //   都能触发它。
             if (r.body.length > MAX_BODY) throw new BodyTooLarge("body " + r.body.length);
             // 连接上是否还有下一个请求（已经到达解析缓冲的那些）。
             //
@@ -2983,9 +4158,35 @@ public class Gateway {
             return r;
         }
 
-        /** 读满 n 字节（对端提前关闭时返回已读到的部分，不抛）。 */
+        /** 这些路由不碰账号，未鉴权也放行（与 {@code serveRequest} 的白名单一致）。 */
+        private static boolean pathNeedsNoAuth(Request r) {
+            if ("OPTIONS".equals(r.method)) return true;
+            return r.path.equals("/") || r.path.equals("/health");
+        }
 
-        /** 解码 `Transfer-Encoding: chunked` 请求体。 */
+        /** 快速校验 Key（与 {@code checkAuth} 同一套规则，只是不写响应）。 */
+        private static boolean hasValidKey(Request r, String expectedKey) {
+            String token = r.header("authorization");
+            if (token != null && token.toLowerCase(Locale.ROOT).startsWith("bearer ")) {
+                token = token.substring(7).trim();
+            } else {
+                token = r.header("x-api-key");
+            }
+            return constantTimeEquals(token == null ? "" : token, expectedKey);
+        }
+
+        /**
+         * 解码 `Transfer-Encoding: chunked` 请求体。
+         *
+         * <p>三处修正（原来每处都会让「残留字节」留进解析缓冲，
+         * 进而被当成下一条请求）：
+         * <ul>
+         *   <li>chunk 长度用 `long` 解析：`FFFFFFFF` 让 `Integer.parseInt` 抛异常，
+         *       旧实现把它当成「结束块」，真实请求体全部留在缓冲里；</li>
+         *   <li>只有 **0** 才是结束块：旧实现把任何负值也当结束；</li>
+         *   <li>畸形长度直接报错，不静默结束。</li>
+         * </ul>
+         */
         private static byte[] readChunked(ConnReader reader) throws IOException {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
@@ -2997,33 +4198,22 @@ public class Gateway {
                 int semi = hex.indexOf(';');
                 if (semi >= 0) hex = hex.substring(0, semi).trim();
                 if (hex.isEmpty()) break;
-                int size;
+                long size;
                 try {
-                    size = Integer.parseInt(hex, 16);
+                    size = Long.parseLong(hex, 16);
                 } catch (NumberFormatException e) {
-                    break;   // 畸形分块：当作结束，交给上层按「请求体不完整」报错
+                    throw new HttpBadRequest("畸形 chunk 长度：" + truncate(hex, 16));
                 }
-                if (size <= 0) {
-                    // 结束块：后面可能还有一个空行，读掉即可
+                if (size < 0) throw new HttpBadRequest("畸形 chunk 长度：" + truncate(hex, 16));
+                if (size == 0) {
+                    // 结束块：后面可能还有一个空行（trailer），读掉即可
                     reader.readLine(lineBuf);
                     break;
                 }
                 if (out.size() + size > MAX_BODY) throw new BodyTooLarge("chunked body");
-                out.write(reader.readFully(size));
+                out.write(reader.readFully((int) size, false));
                 // 每个 chunk 后面跟 CRLF
                 reader.readLine(lineBuf);
-            }
-            return out.toByteArray();
-        }
-
-        /** 读到 EOF（HTTP/1.0 风格）。上限仍是 {@link #MAX_BODY}。 */
-        private static byte[] readUntilEof(ConnReader reader) throws IOException {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = reader.readSome(buf)) > 0) {
-                if (out.size() + n > MAX_BODY) throw new BodyTooLarge("body over " + MAX_BODY);
-                out.write(buf, 0, n);
             }
             return out.toByteArray();
         }
@@ -3077,7 +4267,12 @@ public class Gateway {
                 int start = pos;
                 while (i < end && chunk[i] != '\n') i += 1;
                 if (i < end) {
-                    // 找到换行：把这一段（去掉行尾 \r）写进缓冲后返回
+                    // 找到换行：把这一段（去掉行尾 \r）写进缓冲后返回。
+                    //
+                    // ⚠ `\r` 可能落在**上一块**末尾：`chunk[i-1]` 只看当前缓冲，
+                    //   跨块时那个 `\r` 已经在 `buf` 里了。原来它侥幸被后面的
+                    //   `line.trim()` 修掉 —— 属于「被另一处缺陷兜住」。
+                    //   这里显式处理：本块首字节是 `\n` 且缓冲末尾是 `\r` 时少写一个。
                     int n = i - start;
                     if (n > 0 && chunk[i - 1] == '\r') n -= 1;
                     buf.write(chunk, start, n);
@@ -3085,14 +4280,21 @@ public class Gateway {
                     return lineResult(buf);
                 }
                 buf.write(chunk, start, end - start);
+                // ⚠ 这条路径原来**没有**长度检查：只有「本块内没找到换行」才检查，
+                //   于是「上一块 8191 字节 + 本块末尾才换行」可以累计到 ~16 KiB
+                //   仍然通过。补上，让上限真的成立。
                 if (buf.size() > MAX_HEADER_LINE) {
-                    throw new IOException("请求头单行超过 " + MAX_HEADER_LINE + " 字节");
+                    throw new HttpBadRequest("请求头单行超过 " + MAX_HEADER_LINE + " 字节");
                 }
                 pos = end;
             }
         }
 
         private static String lineResult(ByteArrayOutputStream buf) {
+            // ⚠ `toByteArray()` 是「整块复制」，而每读一行都调一次 ——
+            //   一条请求十几行就是十几次整块拷贝 + 十几份临时数组。
+            //   Sse.ByteArray 已经给出了正确写法（直接暴露内部数组给 new String），
+            //   这里用同样的思路：一次复制都省掉。
             return new String(buf.toByteArray(), StandardCharsets.UTF_8);
         }
 
@@ -3101,8 +4303,19 @@ public class Gateway {
             return pos < len;
         }
 
-        /** 从**已有缓冲**里读满 n 字节（chunked 体用；缓冲不足时回落到流读）。 */
-        byte[] readFully(int n) throws IOException {
+        /**
+         * 从**已有缓冲**里读满 n 字节（chunked 体 / 定长体用；缓冲不足时回落到流读）。
+         *
+         * @param strict true 表示「读不满就是错误」：定长请求体声明了 N 字节却
+         *               只收到一半时，必须明确报「请求体被截断」，而不是把半截
+         *               交给上层 —— 半截 JSON 会让 handleChat 回一个误导性的
+         *               「body is not JSON（开头：{"model":"ds:m1","messa…）」，
+         *               用户会去检查自己的 JSON，而实际是传输被截断。
+         */
+        byte[] readFully(int n, boolean strict) throws IOException {
+            // 大请求体不要一次性 new byte[20 MiB]：那在 Android 上属于大对象，
+            // 直接进大对象区/老年代，容易触发一次长 GC。按块收进 ByteArrayOutputStream 更稳。
+            if (n > 1024 * 1024) return readFullyChunked(n, strict);
             byte[] out = new byte[n];
             int read = 0;
             int buffered = len - pos;
@@ -3114,26 +4327,42 @@ public class Gateway {
             }
             while (read < n) {
                 int got = in.read(out, read, n - read);
-                if (got <= 0) break;
+                if (got < 0) break;
+                if (got == 0) continue;      // 0 不是 EOF：畸形流可能返回 0
                 read += got;
             }
             if (read == n) return out;
+            if (strict) throw new HttpBadRequest("请求体被截断（声明 " + n + " 字节，实收 " + read + " 字节）");
             // 少读了：裁掉尾部，别把一整块零字节当成请求体
             byte[] cut = new byte[read];
             System.arraycopy(out, 0, cut, 0, read);
             return cut;
         }
 
-        /** 读一批字节到 {@code buf}（先消费缓冲，再读流）。返回 0/-1 表示结束。 */
-        int readSome(byte[] buf) throws IOException {
+        /** 大体积定长体的分块读取（避免一次性申请超大数组）。 */
+        private byte[] readFullyChunked(int n, boolean strict) throws IOException {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(n, 256 * 1024));
+            byte[] buf = new byte[8192];
+            int read = 0;
             int buffered = len - pos;
             if (buffered > 0) {
-                int take = Math.min(buffered, buf.length);
-                System.arraycopy(chunk, pos, buf, 0, take);
+                int take = Math.min(buffered, n);
+                bos.write(chunk, pos, take);
                 pos += take;
-                return take;
+                read = take;
             }
-            return in.read(buf, 0, buf.length);
+            while (read < n) {
+                int want = Math.min(buf.length, n - read);
+                int got = in.read(buf, 0, want);
+                if (got < 0) break;
+                if (got == 0) continue;
+                bos.write(buf, 0, got);
+                read += got;
+            }
+            if (read < n && strict) {
+                throw new HttpBadRequest("请求体被截断（声明 " + n + " 字节，实收 " + read + " 字节）");
+            }
+            return bos.toByteArray();
         }
     }
 

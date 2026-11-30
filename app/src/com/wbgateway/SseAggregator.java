@@ -73,6 +73,8 @@ public final class SseAggregator {
         public JSONObject usage;
         /** 解析过程中是否见到过任何可用的 data 帧。 */
         public boolean sawData;
+        /** 是否见到过 `[DONE]`（判断「上游是正常收尾还是中途断流」）。 */
+        public boolean sawDone;
         /** 上游在流里报的错（错误帧）；null 表示没有。 */
         public String streamError;
 
@@ -106,6 +108,17 @@ public final class SseAggregator {
     }
 
     /**
+     * 累计响应的字节上限。
+     *
+     * <p>为什么需要：`aggregateBytes` 原来是「一路 read 到底、`ByteArrayOutputStream`
+     * 无上限倍增」，而项目对请求体有 `MAX_BODY`、对 SSE 单行/单事件也有上限 ——
+     * 唯独聚合路径没有。上游一条不断流的响应可以一路涨到 OOM，
+     * 与 {@code Sse} 里「防止畸形流入侵内存」的说法自相矛盾。
+     * 64 MiB 足够覆盖任何真实回答（按 3 字节/汉字也有 2000 万字）。
+     */
+    private static final int MAX_AGGREGATE = 64 * 1024 * 1024;
+
+    /**
      * 聚合「已经预读了 head 的字节流」。
      *
      * <p>为什么是字节而不是 Reader：SSE 是 UTF-8，一个汉字 3 字节，
@@ -121,9 +134,55 @@ public final class SseAggregator {
         if (rest != null) {
             byte[] buf = new byte[8192];
             int n;
-            while ((n = rest.read(buf)) > 0) all.write(buf, 0, n);
+            while ((n = rest.read(buf)) > 0) {
+                if (all.size() + n > MAX_AGGREGATE) {
+                    throw new IOException("聚合响应超过 " + (MAX_AGGREGATE / 1024 / 1024) + " MiB，已放弃");
+                }
+                all.write(buf, 0, n);
+            }
         }
         return aggregateText(new String(all.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    /**
+     * 直接喂「已解析 JSON 帧」的聚合器。
+     *
+     * <p>给上游本来就是 JSON 帧的链路用（Qoder 非流式）：那里每帧已经
+     * `new JSONObject(...)` 剥过一次壳，再拼成 `data: {...}` 文本交给
+     * {@link #aggregateText} 会让每帧重新解析一遍、并多存一份整段字符串。
+     *
+     * <p>用法：`add(json)` … `finish()`。
+     */
+    public static final class JsonSink {
+        private final Result r = new Result();
+        private final Accumulator acc;
+
+        public JsonSink() {
+            r.created = System.currentTimeMillis() / 1000L;
+            acc = new Accumulator(r);
+        }
+
+        /** 喂一个 JSON 文本帧（解析失败忽略，与逐行路径一致）。 */
+        public void add(String json) {
+            if (json == null || json.isEmpty()) return;
+            if ("[DONE]".equals(json.trim())) {
+                r.sawDone = true;
+                return;
+            }
+            JSONObject chunk;
+            try {
+                chunk = new JSONObject(json);
+            } catch (Exception e) {
+                return;
+            }
+            acc.chunk(chunk, json);
+        }
+
+        /** 收尾并返回聚合结果。 */
+        public Result finish() {
+            acc.finish();
+            return r;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -154,7 +213,7 @@ public final class SseAggregator {
             if (!trimmed.startsWith("data:")) return;
             String data = trimmed.substring("data:".length()).trim();
             if (data.isEmpty()) return;
-            if ("[DONE]".equals(data)) return;
+            if ("[DONE]".equals(data)) { out.sawDone = true; return; }
 
             JSONObject chunk;
             try {
@@ -164,6 +223,18 @@ public final class SseAggregator {
                 // 但如果首帧就是坏 JSON，让它继续跑完仍是正确的（后面可能正常）。
                 return;
             }
+            chunk(chunk, data);
+        }
+
+        /**
+         * 直接吃一个**已解析**的帧。
+         *
+         * <p>给「上游本来就是 JSON 帧」的链路（Qoder 非流式）用：它们拿到的是
+         * 已经解析过一次的对象，再拼成 SSE 文本让这里重新 `new JSONObject`
+         * 等于每帧多一次全量解析 + 一份等长字符串。`data` 只在需要报错原文时用。
+         */
+        void chunk(JSONObject chunk, String rawText) {
+            if (chunk == null) return;
             out.sawData = true;
 
             if (out.id.isEmpty()) out.id = chunk.optString("id", "");
@@ -181,15 +252,45 @@ public final class SseAggregator {
             if (err != null) {
                 String msg = err.optString("message", "");
                 if (msg.isEmpty()) msg = err.optString("code", "");
-                out.streamError = msg.isEmpty() ? data : msg;
+                out.streamError = msg.isEmpty() ? rawText : msg;
                 return;
             }
+            // 华为 CodeArts 的流内错误：`{"error_code":"TM.00001041","error_msg":"…"}`。
+            //
+            // ⚠ 它既不是 `error` 也不是 `code`/`message` —— 三种字段名各一套，
+            //   只认前两种的代价是：并发上限 / 积分耗尽 / 参数非法 / 福利缺失
+            //   全部被聚合成「200 + 空正文」，而这正是 CodeArts 最常见的失败形态
+            //   （免费档 3 个并发会话，撞上限时上游就发这么一帧）。
+            //   `error_code:"0"` 是正常结束标记，不能当错误。
+            Object errorCode = chunk.opt("error_code");
+            if (errorCode != null) {
+                String code = String.valueOf(errorCode).trim();
+                if (!code.isEmpty() && !"0".equals(code) && !"null".equals(code)) {
+                    String msg = chunk.optString("error_msg", chunk.optString("error_message", ""));
+                    out.streamError = msg.isEmpty()
+                            ? "CodeArts 错误码 " + code
+                            : describeCodeArtsError(code, msg);
+                    return;
+                }
+            }
             if (chunk.optJSONArray("choices") == null) {
-                String code = chunk.optString("code", "");
-                String msg = chunk.optString("message", "");
+                // ⚠ 判据必须收紧：`optString` 对数字返回 `String.valueOf`，于是
+                //   `{"code":0}` / `{"code":200,"message":"success"}` 这种**成功标记帧**
+                //   会被当成错误 → 用户看到「上游以 SSE 返回错误：0」。
+                //   `{"message":null}` 也会变成字符串 "null"。同文件的 `error_code`
+                //   分支早就排除了 "0" / "null"，两套判据必须一致。
+                Object rawCode = chunk.opt("code");
+                String code = (rawCode == null || JSONObject.NULL.equals(rawCode))
+                        ? "" : String.valueOf(rawCode).trim();
+                String msg = chunk.optString("message", "").trim();
+                if ("null".equals(msg)) msg = "";
+                boolean codeIsError = !code.isEmpty()
+                        && !"0".equals(code) && !"200".equals(code) && !"success".equalsIgnoreCase(code);
+                boolean msgIsError = !msg.isEmpty()
+                        && !"success".equalsIgnoreCase(msg) && !"ok".equalsIgnoreCase(msg);
                 // 只有「有 code 或 message」才算错误；纯 usage 帧（只有 usage 字段）
                 // 和纯 id 帧（心跳）不能被误判成错误。
-                if (!code.isEmpty() || !msg.isEmpty()) {
+                if (codeIsError || (msgIsError && chunk.optJSONArray("choices") == null)) {
                     out.streamError = msg.isEmpty() ? code : msg;
                     return;
                 }
@@ -260,23 +361,49 @@ public final class SseAggregator {
                     if (!name.isEmpty()) acc.put("name", name);
                     Object args = fn.opt("arguments");
                     if (args != null) {
-                        ((StringBuilder) acc.get("arguments")).append(String.valueOf(args));
+                        // ⚠ 少数实现把 `arguments` 直接给成**对象**，
+                        //   `String.valueOf(object)` 会得到 `{path=a.txt}` 这种
+                        //   非 JSON 文本 —— 客户端拿去 JSON.parse 必然失败。
+                        //   ZcodeBridge 里已有一个处理好的 `argumentsJson`，
+                        //   这里复用它，保持两条链路同一条规则。
+                        ((StringBuilder) acc.get("arguments")).append(argumentsToJson(args));
                     }
                 }
             }
         }
 
         void finish() {
-            // 没有任何 choices 但有 error → 交给调用方按错误处理
-            int n = Math.max(content.size(), Math.max(finish.size(), tools.size()));
-            if (n <= 0) n = out.sawData ? 1 : 0;
-            for (int i = 0; i < n; i += 1) {
-                StringBuilder c = content.get(i);
+            // ⚠ 必须按键的**并集**遍历，不能拿 `size()` 当上界。
+            //
+            //   原来写的是 `int n = max(content.size(), finish.size(), tools.size())`
+            //   然后 `for (i = 0; i < n; i++) content.get(i)` —— 这假定 index 是
+            //   稠密的 0..n-1。上游若只发 `index:1`（部分实现从 1 起编号，或
+            //   n>1 时只回一个候选却把 index 标成 1），`get(0)` 得到 null，
+            //   于是输出 `contents=[""]`、`choices=1` —— **整条回答被静默丢弃**，
+            //   客户端收到「200 + 空回答」，正是本项目最忌讳的假成功。
+            //   反过来 index 有空洞（0、2）时会产出 4 个幽灵候选。
+            java.util.TreeSet<Integer> keys = new java.util.TreeSet<>();
+            keys.addAll(content.keySet());
+            keys.addAll(finish.keySet());
+            keys.addAll(tools.keySet());
+            if (keys.isEmpty()) {
+                // 一帧 choices 都没有：交给调用方判断（`sawData` 已知）
+                out.choices = out.sawData ? 1 : 0;
+                for (int i = 0; i < out.choices; i += 1) {
+                    out.contents.add("");
+                    out.reasonings.add("");
+                    out.finishes.add("stop");
+                    out.toolCalls.add(new ArrayList<Map<String, Object>>());
+                }
+                return;
+            }
+            for (int idx : keys) {
+                StringBuilder c = content.get(idx);
                 out.contents.add(c == null ? "" : c.toString());
-                StringBuilder r = reasoning.get(i);
+                StringBuilder r = reasoning.get(idx);
                 out.reasonings.add(r == null ? "" : r.toString());
-                String f = finish.get(i);
-                TreeMap<Integer, Map<String, Object>> slot = tools.get(i);
+                String f = finish.get(idx);
+                TreeMap<Integer, Map<String, Object>> slot = tools.get(idx);
                 if (!"".equals(f == null ? "" : f)) {
                     out.finishes.add(f);
                 } else {
@@ -286,7 +413,7 @@ public final class SseAggregator {
                 if (slot != null) list.addAll(slot.values());
                 out.toolCalls.add(list);
             }
-            out.choices = n;
+            out.choices = keys.size();
         }
 
         private static void appendText(TreeMap<Integer, StringBuilder> map, int index, String text) {
@@ -308,9 +435,129 @@ public final class SseAggregator {
         }
     }
 
+    /**
+     * 把 `function.arguments` 归一成**字符串**。
+     *
+     * <p>OpenAI 的约定是字符串；若上游给了对象，必须序列化成 JSON 字符串，
+     * 否则客户端拿到的是 `[object Object]` / `{path=a.txt}` 这类非 JSON 文本。
+     * 大部分情况下入参本来就是字符串，这条路径零分配。
+     */
+    static String argumentsToJson(Object args) {
+        if (args == null || JSONObject.NULL.equals(args)) return "";
+        if (args instanceof String) return (String) args;
+        if (args instanceof JSONObject || args instanceof JSONArray) {
+            try {
+                return String.valueOf(args);
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+        // ⚠ 桌面验证的 org.json 替身把嵌套对象存成 Map/List（Android 版是
+        //   JSONObject/JSONArray）。两条路径都要能序列化，否则「对象型
+        //   arguments」在真机上正常、在离线验证里变成 `{path=a.txt}`。
+        if (args instanceof java.util.Map || args instanceof java.util.List) {
+            StringBuilder sb = new StringBuilder(64);
+            appendPlainJson(sb, args);
+            return sb.toString();
+        }
+        // 数字 / 布尔：都退化成 JSON 字面量
+        String s = String.valueOf(args);
+        return "null".equals(s) ? "" : s;
+    }
+
+    /** 把 Map / List / 标量写成 JSON（只用于「替身返回 Map」这条兼容路径）。 */
+    private static void appendPlainJson(StringBuilder sb, Object v) {
+        if (v == null) {
+            sb.append("null");
+            return;
+        }
+        if (v instanceof java.util.Map) {
+            sb.append('{');
+            boolean first = true;
+            for (Object o : ((java.util.Map<?, ?>) v).entrySet()) {
+                java.util.Map.Entry<?, ?> e = (java.util.Map.Entry<?, ?>) o;
+                if (!first) sb.append(',');
+                first = false;
+                sb.append('"').append(escapeJson(String.valueOf(e.getKey()))).append("\":");
+                appendPlainJson(sb, e.getValue());
+            }
+            sb.append('}');
+            return;
+        }
+        if (v instanceof java.util.List) {
+            sb.append('[');
+            boolean first = true;
+            for (Object o : (java.util.List<?>) v) {
+                if (!first) sb.append(',');
+                first = false;
+                appendPlainJson(sb, o);
+            }
+            sb.append(']');
+            return;
+        }
+        if (v instanceof Boolean || v instanceof Number) {
+            sb.append(v);
+            return;
+        }
+        sb.append('"').append(escapeJson(String.valueOf(v))).append('"');
+    }
+
+    private static String escapeJson(String s) {
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i += 1) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     // -----------------------------------------------------------------------
     // 输出
     // -----------------------------------------------------------------------
+
+    /**
+     * CodeArts 的业务错误码 → 一句能动手的话。
+     *
+     * <p>为什么必须翻译：上游这些码的文案要么是英文缩写，要么干脆不写
+     * 「该怎么办」。用户在 App 里看到 `TM.00001041` 只会以为网关坏了，
+     * 而真实原因是「免费档每账号 3 个并发会话，已经占满」——
+     * 处置是「等约 2 分钟」或「换模型」，不是重装 App。
+     *
+     * <p>码表来源：参考实现（dsh-codearts）逐条实测记录，见 upstream.ts 的常量。
+     *
+     * @param code 上游 error_code
+     * @param msg  上游 error_msg（原样保留在末尾，便于报障）
+     * @return 面向用户的说明
+     */
+    static String describeCodeArtsError(String code, String msg) {
+        String base;
+        if ("TM.00001041".equals(code)) {
+            base = "CodeArts 并发会话已达上限（免费档每账号 3 个），请等约 2 分钟或换一个模型";
+        } else if ("TM.00001050".equals(code)) {
+            base = "CodeArts 积分已用尽，请到 CodeArts 控制台查看额度";
+        } else if ("InferHub.4004.200".equals(code)) {
+            base = "该模型是 CodeArts 的限时福利，当前账号未获得资格";
+        } else if ("InferHub.001001005.400".equals(code)) {
+            base = "CodeArts 判定请求参数非法（最常见是 max_tokens 过大或 prompt 超出窗口）";
+        } else if (code.startsWith("InferHub.ModelArts.") && code.endsWith(".429")) {
+            base = "CodeArts 模型级 TPM 配额超限，请稍后或换账号";
+        } else if (code.startsWith("TM.")) {
+            base = "CodeArts 拒绝了这次请求（业务码 " + code + "）";
+        } else {
+            base = "CodeArts 上游返回错误（" + code + "）";
+        }
+        if (msg == null || msg.isEmpty()) return base;
+        return base + "。上游原话：" + msg;
+    }
 
     /**
      * 把聚合结果组装成 OpenAI 的 {@code chat.completion}。
@@ -357,16 +604,11 @@ public final class SseAggregator {
                 resp.put("usage", normalizeUsage(r.usage));
             }
         } catch (Exception e) {
-            // 组装失败也要给出结构合法的错误，别返回半截 JSON
-            JSONObject err = new JSONObject();
-            try {
-                JSONObject inner = new JSONObject();
-                inner.put("message", "聚合流式响应失败：" + e);
-                inner.put("type", "internal_error");
-                err.put("error", inner);
-            } catch (Exception ignored) {
-            }
-            return err;
+            // ⚠ 原来这里返回一个 `{"error":…}` 对象，而调用方是
+            //   `writeRaw(out, 200, …, toCompletion(...).toString())` ——
+            //   于是**HTTP 200 + error 体**：客户端按成功分支走，再取
+            //   `choices[0]` 就崩了。现在返回 null，由调用方决定状态码。
+            return null;
         }
         return resp;
     }

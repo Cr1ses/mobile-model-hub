@@ -40,6 +40,15 @@ import java.util.Map;
 public class LoginProviders {
 
     /**
+     * 从 UA 里抠版本号：取第一个 `名字/版本` 的版本段。
+     *
+     * <p>允许版本里带 `-` / `_` / `.` 与字母（有的客户端用 `2.63.2-rc1`），
+     * 但不吃空格 —— 否则 `WorkBuddy/5.8.3 WorkBuddy AI/…` 会把整串都吞掉。
+     */
+    private static final java.util.regex.Pattern VERSION_IN_UA =
+            java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_.-]*/([0-9][0-9A-Za-z._-]*)");
+
+    /**
      * 单次请求默认超时。
      *
      * <p>登录类接口（申请 state、换 token）比读接口更容易被上游拖慢，
@@ -82,6 +91,30 @@ public class LoginProviders {
          * 出错机会，而多数 OpenAI 兼容上游本来就支持非流式。
          */
         public boolean streamOnly = false;
+
+        /**
+         * 客户端版本号 —— **从 {@link #userAgent} 里解析出来，不写字面量**。
+         *
+         * <p>为什么必须这样：上游会校验 `User-Agent` 与 `X-IDE-Version` 是否一致。
+         * 两个独立字面量在下次版本升级时必然漂移（本项目 README 里记过一次
+         * 「UA 说 5.5.2、头说别的」的老问题），届时表现为「同一条请求一半像官方
+         * 客户端、一半不像」——比整体旧一个版本更容易被挑出来。
+         *
+         * <p>解析规则与参考实现一致：取 UA 里第一个 `名字/版本` 的版本段。
+         * 解析不到就返回空串，调用方自行决定是否发送该头。
+         *
+         * @return 形如 `5.8.3`；解析不到返回空串
+         */
+        public String version() {
+            return versionOf(userAgent);
+        }
+
+        /** 从 UA 字符串里抠版本号（`WorkBuddy/5.8.3 …` → `5.8.3`）。 */
+        public static String versionOf(String ua) {
+            if (ua == null || ua.isEmpty()) return "";
+            java.util.regex.Matcher m = VERSION_IN_UA.matcher(ua);
+            return m.find() ? m.group(1) : "";
+        }
 
         /**
          * 该上游是否要求 messages[0] 必须是 system 角色。
@@ -140,7 +173,7 @@ public class LoginProviders {
                 WB_INTL, "WorkBuddy AI（国际版）",
                 "https://www.workbuddy.ai", "www.workbuddy.ai",
                 "workbuddy-ai", "workbuddy",
-                "WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/5.5.2",
+                "WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/5.8.3",
                 "https://www.workbuddy.ai/login?platform=workbuddy-ai&state={state}",
                 true));
 
@@ -1238,6 +1271,19 @@ public class LoginProviders {
             "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin";
 
     /**
+     * CodeArts 聊天端点的 `max_tokens` 服务端硬上限。
+     *
+     * <p>实测（参考实现逐值直连二分验证，2026-09-30）：福利模型标称
+     * 393216 / 384000，但超过 65536 就在**流的第一帧**回
+     * {@code InferHub.001001005.400 "The request param is invalid, Please check it"}，
+     * 且报错不告诉你是哪个参数。没测过的模型一律退到这个保守值 —— 它保证请求能过。
+     *
+     * <p>这条上限由服务端控制、会漂（GLM-5.2 的 131072 在 2026-10-10 复测已被收），
+     * 所以它是「兜底」而不是「目录值」：目录里仍然显示上游标称值。
+     */
+    public static final int CODEARTS_MAX_TOKENS_CEILING = 65536;
+
+    /**
      * 拉 CodeArts 的真实模型清单（签名 GET）。
      *
      * <p>响应结构（实测自客户端解析逻辑）：
@@ -1286,6 +1332,13 @@ public class LoginProviders {
                 int maxTok = m.optInt("max_tokens", 0);
                 if (maxTok > 0) spec.maxOutput = maxTok;
                 if (m.optBoolean("supports_images", false)) spec.supportsImages = true;
+                // 服务端硬上限：上游标称值**不可信**。
+                //
+                // 福利网关把 DeepSeek 标成 393216 / 384000，而聊天端点超过 65536
+                // 就在流的第一帧回 InferHub.001001005.400；照抄标称值等于让该模型的
+                // 每条请求都失败，且报错完全不提「是 max_tokens 太大」。
+                // 这里留 0 表示「不知道」，由 Gateway 的全局兜底夹住。
+                spec.maxTokensCeiling = CODEARTS_MAX_TOKENS_CEILING;
                 // 积分倍率：`credit[]` 每档一条，取 `ratio_display`（如 `0.7x`）
                 applyCodeArtsCredit(spec, m.optJSONArray("credit"));
                 out.specs.put(id, spec);

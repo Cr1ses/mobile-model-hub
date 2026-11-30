@@ -75,6 +75,23 @@ public final class ModelSpec {
     public String queuedNote = "";
 
     /**
+     * `max_tokens` 的**服务端硬上限**（0 = 不限）。
+     *
+     * <p>为什么需要与 {@link #maxOutput} 分开：{@code maxOutput} 是「模型声明的
+     * 输出上限」，而这里是「超过就一定失败的服务端限制」，两者可能差一个数量级。
+     *
+     * <p>实测例子（CodeArts，2026-09-30 逐值直连二分验证）：福利网关把
+     * DeepSeek 系列标成 393216 / 384000，但聊天端点**超过 65536 就在流的
+     * 第一帧**回 {@code InferHub.001001005.400 "The request param is invalid"}。
+     * 而这条上限由服务端控制、会漂（GLM-5.2 的 131072 在 2026-10-10 复测已被收）。
+     *
+     * <p>所以：目录里写标称值给用户看，真正发请求时用这个值兜底。
+     * 它比 {@code maxOutput} **优先**（取两者较小值），否则「标称 393216」会把
+     * 每一个请求都打死。
+     */
+    public int maxTokensCeiling = 0;
+
+    /**
      * 从 WorkBuddy 的 `data.models[]` 的一条解析。
      *
      * <p>字段名按实测：`name` / `maxInputTokens` / `maxOutputTokens` /

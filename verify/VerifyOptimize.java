@@ -283,8 +283,72 @@ public class VerifyOptimize {
         keepAlive();
 
         System.out.println();
+        System.out.println("=== 19. SSE 聚合：稀疏 index / 成功码不被误判 ===");
+        aggregateEdgeCases();
+
+        System.out.println();
         System.out.println("=== 结果：PASS " + pass + " / FAIL " + fail + " ===");
         if (fail > 0) System.exit(1);
+    }
+
+    // -----------------------------------------------------------------------
+    // 19. SSE 聚合的边界：稀疏 index / 成功码
+    // -----------------------------------------------------------------------
+    static void aggregateEdgeCases() {
+        // ① 上游只发 index:1（部分实现从 1 起编号）。
+        //   旧实现用 `size()` 当上界、按下标 0 取值，会得到 null → 输出空回答。
+        String sparse = "data: {\"id\":\"s\",\"model\":\"m\",\"choices\":[{\"index\":1,"
+                + "\"delta\":{\"content\":\"唯一候选\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"id\":\"s\",\"model\":\"m\",\"choices\":[{\"index\":1,"
+                + "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        SseAggregator.Result r1 = SseAggregator.aggregateText(sparse);
+        check("稀疏 index（只有 1）不丢候选",
+                r1.choices == 1 && "唯一候选".equals(r1.contents.get(0)),
+                "choices=" + r1.choices + " content=" + r1.contents);
+
+        // ② index 有空洞（0 与 2）：不能造出 1 号幽灵候选。
+        String hole = "data: {\"id\":\"h\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"}}]}\n\n"
+                + "data: {\"id\":\"h\",\"choices\":[{\"index\":2,\"delta\":{\"content\":\"C\"},\"finish_reason\":\"stop\"}]}\n\n";
+        SseAggregator.Result r2 = SseAggregator.aggregateText(hole);
+        check("index 有空洞时不产生幽灵候选",
+                r2.choices == 2 && "A".equals(r2.contents.get(0)) && "C".equals(r2.contents.get(1)),
+                "choices=" + r2.choices + " contents=" + r2.contents);
+
+        // ③ `{"code":0}` / `{"code":200,"message":"success"}` 是成功标记，不是错误。
+        String okCode = "data: {\"code\":0,\"message\":\"success\"}\n\n"
+                + "data: {\"id\":\"k\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"好\"},"
+                + "\"finish_reason\":\"stop\"}]}\n\n";
+        SseAggregator.Result r3 = SseAggregator.aggregateText(okCode);
+        check("code:0 + success 不被判成上游错误",
+                r3.streamError == null && "好".equals(r3.contents.get(0)),
+                "streamError=" + r3.streamError + " content=" + r3.contents);
+
+        String ok200 = "data: {\"code\":200,\"message\":\"success\"}\n\n"
+                + "data: {\"id\":\"k2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"好\"},"
+                + "\"finish_reason\":\"stop\"}]}\n\n";
+        SseAggregator.Result r4 = SseAggregator.aggregateText(ok200);
+        check("code:200 + success 不被判成上游错误", r4.streamError == null,
+                "streamError=" + r4.streamError);
+
+        // ④ 真正的错误码仍然要能识别（防止上面两条把错误识别也放宽掉）。
+        String bad = "data: {\"code\":\"invalid_model_error\",\"message\":\"Unsupported model\"}\n\n";
+        SseAggregator.Result r5 = SseAggregator.aggregateText(bad);
+        check("真正的业务错误码仍然被识别", r5.streamError != null
+                && r5.streamError.contains("Unsupported model"), String.valueOf(r5.streamError));
+
+        // ⑤ 一帧内容都没有时 sawData 为假（调用方据此报 502，而不是 200 + 空回答）。
+        SseAggregator.Result r6 = SseAggregator.aggregateText(": heartbeat\n\n");
+        check("只有心跳时 sawData=false（不伪装成空成功）", !r6.sawData && r6.choices == 0,
+                "sawData=" + r6.sawData + " choices=" + r6.choices);
+
+        // ⑥ tool_calls 的 arguments 若上游给的是对象，必须序列化成 JSON 字符串。
+        String objArgs = "data: {\"id\":\"t\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
+                + "[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":"
+                + "{\"name\":\"f\",\"arguments\":{\"path\":\"a.txt\"}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        SseAggregator.Result r7 = SseAggregator.aggregateText(objArgs);
+        String built = SseAggregator.toCompletion(r7, "x", "m").toString();
+        check("对象型 arguments 被转成 JSON 字符串",
+                built.contains("\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\""), built);
     }
 
     // -----------------------------------------------------------------------
