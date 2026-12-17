@@ -78,8 +78,9 @@ final class QoderProbe {
         if (uid.isEmpty() || token.isEmpty()) {
             return new QoderProbeResult(model, UNKNOWN, "凭据不完整（缺 uid 或 token）");
         }
+        // 机器身份与聊天共用同一个：没有时由 uid 稳定派生，绝不用 uid 本身顶替。
         String machineId = channel.machineId == null || channel.machineId.isEmpty()
-                ? uid : channel.machineId;
+                ? QoderCosy.deriveMachineId(uid) : channel.machineId;
 
         String url = base + LoginProviders.QODER_ALGO_PATH;
         HttpURLConnection conn = null;
@@ -93,9 +94,11 @@ final class QoderProbe {
             String encoded = QoderCosy.cosyEncode(inferBody.getBytes("UTF-8"));
 
             QoderCosy.Session session = QoderCosy.newSession(
-                    uid, channel.nickname, token, machineId, machineId, "5");
+                    uid, channel.nickname, token, machineId, machineId,
+                    QoderCosy.COSY_MACHINE_TYPE);
             String payloadB64 = QoderCosy.buildPayloadB64(session.info);
-            String date = QoderCosy.rfc1123();
+            // Bearer 签名族用 Unix 秒（与聊天一致；旧实现误用 RFC1123）
+            String date = QoderCosy.cosyDateSeconds();
             String sig = QoderCosy.signRequest(payloadB64, session.cosyKey, date,
                     encoded, QoderCosy.pathSigFrom(url));
 
@@ -106,20 +109,27 @@ final class QoderProbe {
             conn.setReadTimeout(45_000);
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("User-Agent", QoderCosy.USER_AGENT);
             conn.setRequestProperty("Authorization", QoderCosy.composeBearer(payloadB64, sig));
             conn.setRequestProperty("cosy-key", session.cosyKey);
             conn.setRequestProperty("cosy-user", uid);
             conn.setRequestProperty("cosy-machineid", machineId);
             conn.setRequestProperty("cosy-machinetoken", machineId);
-            conn.setRequestProperty("cosy-machinetype", "5");
-            conn.setRequestProperty("cosy-clienttype", "5");
-            conn.setRequestProperty("cosy-business-product", "cli");
+            conn.setRequestProperty("cosy-machinetype", QoderCosy.COSY_MACHINE_TYPE);
+            conn.setRequestProperty("cosy-clienttype", QoderCosy.COSY_CLIENT_TYPE);
+            conn.setRequestProperty("cosy-business-product", QoderCosy.COSY_BUSINESS_PRODUCT);
             conn.setRequestProperty("cosy-business-type", "agent");
             conn.setRequestProperty("cosy-scene", "assistant");
-            conn.setRequestProperty("cosy-version", QoderCosy.COSY_VERSION);
+            conn.setRequestProperty("cosy-version", QoderCosy.COSY_VERSION_HEADER);
             conn.setRequestProperty("cosy-date", date);
+            conn.setRequestProperty("cosy-data-policy", QoderCosy.COSY_DATA_POLICY);
+            conn.setRequestProperty("login-version", "v2");
             conn.setRequestProperty("X-Model-Key", model);
             conn.setRequestProperty("X-Model-Source", "system");
+            // 指纹伪装：探测会**挨个模型**打一遍上游，是风控眼里最密集的一条
+            // 路径。画像与聊天链路必须是同一个客户端，否则「聊天是一台机器、
+            // 探测是另一台」比不快更糟。
+            Fingerprint.apply(conn, channel);
 
             OutputStream os = conn.getOutputStream();
             os.write(encoded.getBytes("UTF-8"));

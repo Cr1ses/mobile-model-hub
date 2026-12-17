@@ -33,12 +33,16 @@ public class VerifyQoder {
 
     public static void main(String[] args) {
         System.out.println("=== 1. 聊天基址（写错就整条不通）===");
-        check("国际版基址是 api2-v2.qoder.sh/model/v1",
-                "https://api2-v2.qoder.sh/model/v1".equals(
+        // 2026-12-14 按 dsh-our-free-model 回到 api2.qoder.sh（插件 encryptedInferBase）。
+        // 中间的 api1.qoder.sh 是绕 NGHTTP2_INTERNAL_ERROR 的替代地址，已按插件改回。
+        check("国际版基址是 api2.qoder.sh（插件 encryptedInferBase）",
+                "https://api2.qoder.sh".equals(
                         LoginProviders.chatBaseFor(LoginProviders.QODER)),
                 LoginProviders.chatBaseFor(LoginProviders.QODER));
-        // CN 没有公开 OpenAI 兼容端点（/model/v1/chat/completions 实测 404），
-        // 所以这里存的是**根地址**，algo 路径由 proxyChatQoder 自己拼。
+        check("基址里不再出现已下线的 api2-v2",
+                !LoginProviders.chatBaseFor(LoginProviders.QODER).contains("api2-v2"),
+                LoginProviders.chatBaseFor(LoginProviders.QODER));
+        // 两区域现在语义相同：都是 cosy 网关根地址，algo 路径由 proxyChatQoder 自己拼。
         check("中国版基址是根地址 gateway.qoder.com.cn",
                 "https://gateway.qoder.com.cn".equals(
                         LoginProviders.chatBaseFor(LoginProviders.QODER_CN)),
@@ -47,50 +51,98 @@ public class VerifyQoder {
                 "https://gateway.qoder.com.cn".equals(
                         LoginProviders.qoderAlgoBase(LoginProviders.QODER_CN)),
                 LoginProviders.qoderAlgoBase(LoginProviders.QODER_CN));
-        check("国际版 algo 基址是 api2.qoder.sh（与公开端点 api2-v2 不同主机）",
+        check("国际版 algo 基址是 api2.qoder.sh（与基址同主机）",
                 "https://api2.qoder.sh".equals(
                         LoginProviders.qoderAlgoBase(LoginProviders.QODER)),
                 LoginProviders.qoderAlgoBase(LoginProviders.QODER));
+        check("基址与 algo 基址同主机（cosy 三端点共用一台网关）",
+                LoginProviders.chatBaseFor(LoginProviders.QODER)
+                        .equals(LoginProviders.qoderAlgoBase(LoginProviders.QODER)), "");
 
         System.out.println();
-        System.out.println("=== 2. 真实可用模型集合（实测 200 的才留）===");
+        System.out.println("=== 2. 模型清单与插件 3.1.0 fallbackModels 同步（国际版 17 / 中国版 14）===");
         java.util.List<String> usable = LoginProviders.qoderUsableModels();
-        check("恰好 6 个可用模型", usable.size() == 6, "共 " + usable.size() + " 个");
-        for (String must : new String[]{"ultimate", "qmodel", "kmodel", "gmodel", "dmodel", "mmodel"}) {
+        check("国际版内置清单 17 条（QODER_FALLBACK_MODELS）", usable.size() == 17,
+                "共 " + usable.size() + " 个");
+        for (String must : new String[]{"auto", "ultimate", "performance", "efficient",
+                "smodel", "cmodel", "qmodel_38max", "qfmodel", "qmodel_latest", "qmodel",
+                "kmodel_latest", "kmodel", "gmodel", "gfmodel", "dmodel", "dfmodel", "mmodel"}) {
             check("含 " + must, usable.contains(must), "");
         }
-        // 这些实测是 400 Unsupported model / 429，不能出现在清单里
-        // 「需订阅」的模型**要列出来**（否则用户不知道升级能多用什么），
-        // 但必须带标记，不能混在可用项里当成能直接用的。
+        // 旧版本用过、但插件 3.1.0 fallback 已不再声明的 id 要清掉
+        for (String gone : new String[]{"fast", "jmodel", "mmodel_latest", "gmodel_latest"}) {
+            check("国际版不再含已移除的 " + gone, !usable.contains(gone), "");
+        }
+        check("默认兜底清单与 qoderUsableModels 同序",
+                LoginProviders.defaultModelsFor(LoginProviders.QODER).equals(usable), "");
+
+        java.util.List<String> cn = LoginProviders.qoderUsableModels(LoginProviders.QODER_CN);
+        check("中国版内置清单 14 条（QODER_CN_FALLBACK_MODELS）", cn.size() == 14,
+                "共 " + cn.size() + " 个");
+        for (String must : new String[]{"auto", "qmodel_38max", "qfmodel", "qmodel_latest",
+                "qmodel", "q37fmodel", "dmodel", "dfmodel", "gmodel", "gfmodel",
+                "gm51model", "kmodel_latest", "kmodel", "mmodel"}) {
+            check("中国版含 " + must, cn.contains(must), "");
+        }
+        for (String gone : new String[]{"ultimate", "performance", "efficient", "smodel",
+                "cmodel", "fast", "jmodel", "mmodel_latest", "gmodel_latest"}) {
+            check("中国版不含 " + gone, !cn.contains(gone), "");
+        }
+        check("中国版默认兜底清单与 qoderUsableModels 同序",
+                LoginProviders.defaultModelsFor(LoginProviders.QODER_CN).equals(cn), "");
+
+        // 可用性随账号额度变，不能静态打标
         java.util.Map<String, ModelSpec> allSpecs = LoginProviders.qoderBuiltinSpecs();
         for (String sub : new String[]{"cmodel", "smodel", "qmodel_38max", "qfmodel",
                 "qmodel_latest", "kmodel_latest", "gfmodel", "dfmodel"}) {
-            check("清单含需订阅的 " + sub,
+            check("清单含 " + sub,
                     LoginProviders.defaultModelsFor(LoginProviders.QODER).contains(sub),
                     LoginProviders.defaultModelsFor(LoginProviders.QODER).toString());
-            // 不再静态标记：可用性随账号额度变，必须由运行时探测写。
-            // 静态打标会把「此刻恰好能用」误报成「需要订阅」（实测 5 天内就翻转了）。
             check(sub + " 未被静态标记（交给运行时探测）",
                     allSpecs.containsKey(sub) && !allSpecs.get(sub).queued, "");
         }
-        check("可用集（qoderUsableModels）本身不含需订阅的 cmodel",
-                !LoginProviders.qoderUsableModels(LoginProviders.QODER).contains("cmodel"), "");
+        check("可用集（qoderUsableModels）本身也含 cmodel（国际版 fallback 里有）",
+                LoginProviders.qoderUsableModels(LoginProviders.QODER).contains("cmodel"), "");
 
         System.out.println();
-        System.out.println("=== 3. 规格只给可用模型配（避免「看起来能用」）===");
+        System.out.println("=== 3. 规格表覆盖清单里每个 id（分区域）===");
         java.util.Map<String, ModelSpec> specs = LoginProviders.qoderBuiltinSpecs();
-        check("规格表 = 可用 + 需订阅（14 = 6 + 8）", specs.size() == 14,
-                "实际 " + specs.size());
+        java.util.Map<String, ModelSpec> cnSpecs =
+                LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN);
+        int missing = 0;
         for (String id : usable) {
-            check("有 " + id + " 的规格", specs.containsKey(id), "");
+            if (!specs.containsKey(id)) missing += 1;
         }
+        for (String id : cn) {
+            if (!cnSpecs.containsKey(id)) missing += 1;
+        }
+        check("两区域清单里每个 id 都有规格（缺 " + missing + " 条）", missing == 0, "");
         ModelSpec g = specs.get("gmodel");
         check("gmodel 是 GLM-5.3", g != null && "GLM-5.3".equals(g.name), g == null ? "" : g.name);
         check("gmodel 倍率 x0.8", g != null && "x0.8".equals(g.creditRate),
                 g == null ? "" : g.creditRate);
         ModelSpec u = specs.get("ultimate");
         check("ultimate 倍率 x2", u != null && "x2".equals(u.creditRate), u == null ? "" : u.creditRate);
+        check("ultimate 默认档 high（插件 defaultEffort）",
+                u != null && "high".equals(u.defaultEffort), u == null ? "" : u.defaultEffort);
+        check("国际版 qmodel_38max 默认档 xhigh",
+                specs.get("qmodel_38max") != null
+                        && "xhigh".equals(specs.get("qmodel_38max").defaultEffort), "");
+        check("中国版 qmodel_38max 默认档 medium",
+                cnSpecs.get("qmodel_38max") != null
+                        && "medium".equals(cnSpecs.get("qmodel_38max").defaultEffort), "");
+        check("中国版 mmodel 是 MiniMax-M2.7（200K、不支持图片）",
+                cnSpecs.get("mmodel") != null
+                        && "MiniMax-M2.7".equals(cnSpecs.get("mmodel").name)
+                        && cnSpecs.get("mmodel").contextWindow == 200000
+                        && !cnSpecs.get("mmodel").supportsImages, "");
+        check("国际版 mmodel 仍是 MiniMax-M3（1M）",
+                specs.get("mmodel") != null && "MiniMax-M3".equals(specs.get("mmodel").name)
+                        && specs.get("mmodel").contextWindow == 1000000, "");
+        check("中国版独有 q37fmodel / gm51model 有规格",
+                cnSpecs.containsKey("q37fmodel") && cnSpecs.containsKey("gm51model"), "");
         check("任何一条都有倍率（Qoder 按倍率计费）", allHaveRate(specs), "");
+        check("中国版规格也都有倍率", allHaveRate(cnSpecs), "");
 
         System.out.println();
         System.out.println("=== 4. 鉴权：不需要 WASM 签名（曾经判断错了）===");

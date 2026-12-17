@@ -628,7 +628,7 @@ public class Verify {
 
         System.out.println();
         System.out.println("=== 13. 模型对外用真实名，内部 key 仍可路由 ===");
-        // 需求：客户端模型选择器里要看到 `Qwen3.7-Plus`，不是 `qmodel`。
+        // 需求：客户端模型选择器里要看到 `Qwen3.7-Max`，不是内部 key `qmodel_latest`。
         // 但路由必须还能用内部 key —— 所以两边都要通。
         Channel nameCh = new Channel();
         nameCh.id = "qcn";
@@ -642,20 +642,20 @@ public class Verify {
             if (!nameCh.cachedModels.contains(id)) nameCh.cachedModels.add(id);
         }
 
-        check("displayNameOf 返回真实名", "Qwen3.7-Plus".equals(nameCh.displayNameOf("qmodel")),
-                nameCh.displayNameOf("qmodel"));
+        check("displayNameOf 返回真实名", "Qwen3.7-Max".equals(nameCh.displayNameOf("qmodel_latest")),
+                nameCh.displayNameOf("qmodel_latest"));
         check("Kimi 真实名正确", "Kimi-K2.8-Preview".equals(nameCh.displayNameOf("kmodel")),
                 nameCh.displayNameOf("kmodel"));
         check("GLM 真实名正确", "GLM-5.3".equals(nameCh.displayNameOf("gmodel")),
                 nameCh.displayNameOf("gmodel"));
 
         // 反查：真实名 -> 内部 key
-        check("真实名能反查回内部 key", "qmodel".equals(nameCh.resolveModelId("Qwen3.7-Plus")),
-                String.valueOf(nameCh.resolveModelId("Qwen3.7-Plus")));
-        check("内部 key 原样通过", "qmodel".equals(nameCh.resolveModelId("qmodel")),
-                String.valueOf(nameCh.resolveModelId("qmodel")));
-        check("大小写不敏感", "qmodel".equals(nameCh.resolveModelId("qwen3.7-plus")),
-                String.valueOf(nameCh.resolveModelId("qwen3.7-plus")));
+        check("真实名能反查回内部 key", "qmodel_latest".equals(nameCh.resolveModelId("Qwen3.7-Max")),
+                String.valueOf(nameCh.resolveModelId("Qwen3.7-Max")));
+        check("内部 key 原样通过", "qmodel_latest".equals(nameCh.resolveModelId("qmodel_latest")),
+                String.valueOf(nameCh.resolveModelId("qmodel_latest")));
+        check("大小写不敏感", "qmodel_latest".equals(nameCh.resolveModelId("qwen3.7-max")),
+                String.valueOf(nameCh.resolveModelId("qwen3.7-max")));
         check("不存在的名字返回 null", nameCh.resolveModelId("no-such-model") == null, "");
 
         // 没规格时不能编造名字，退回 id
@@ -670,18 +670,18 @@ public class Verify {
         config.channels.add(nameCh);
         HttpURLConnection lm = get("http://127.0.0.1:18787/v1/models", "test-key-123");
         String lmBody = readAll(lm.getInputStream());
-        check("模型列表用真实名", lmBody.contains("qcn:Qwen3.7-Plus"), lmBody);
+        check("模型列表用真实名", lmBody.contains("qcn:Qwen3.7-Max"), lmBody);
         check("模型列表不再用内部 key 当 id",
-                !lmBody.contains("\"id\":\"qcn:qmodel\""), lmBody);
+                !lmBody.contains("\"id\":\"qcn:qmodel_latest\""), lmBody);
         check("同时给出 upstream_id 便于排查",
-                lmBody.contains("\"upstream_id\":\"qmodel\""), lmBody);
+                lmBody.contains("\"upstream_id\":\"qmodel_latest\""), lmBody);
         config.channels.remove(nameCh);
 
         System.out.println();
         System.out.println("=== 14. 上游调用自动填规格（上下文 / 输出 / 推理档位）===");
-        // 规格来自内置实测表：qmodel=Qwen3.7-Plus，1M 上下文、推理档位 default
+        // 规格来自内置实测表：qmodel_latest=Qwen3.7-Max，1M 上下文、推理档位 default
         com.wbgateway.ModelSpec qs = new com.wbgateway.ModelSpec();
-        qs.name = "Qwen3.7-Plus";
+        qs.name = "Qwen3.7-Max";
         qs.contextWindow = 1000000;
         qs.maxOutput = 64000;
         qs.supportsImages = true;
@@ -690,8 +690,8 @@ public class Verify {
         qs.defaultEffort = "high";
 
         // 客户端只给 messages：其余全部要自动补齐
-        String minimal = "{\"model\":\"qmodel\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-        String built = com.wbgateway.Gateway.buildQoderInferBody("qmodel", minimal, qs);
+        String minimal = "{\"model\":\"qmodel_latest\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        String built = com.wbgateway.Gateway.buildQoderInferBody("qmodel_latest", minimal, qs);
         org.json.JSONObject bo = new org.json.JSONObject(built);
         org.json.JSONObject mcfg = bo.optJSONObject("model_config");
         org.json.JSONObject pars = bo.optJSONObject("parameters");
@@ -711,15 +711,15 @@ public class Verify {
         check("is_vl 按规格（支持图片）",
                 mcfg != null && mcfg.optBoolean("is_vl", false), "");
         check("display_name 传真实名",
-                mcfg != null && "Qwen3.7-Plus".equals(mcfg.optString("display_name", "")),
+                mcfg != null && "Qwen3.7-Max".equals(mcfg.optString("display_name", "")),
                 mcfg == null ? "" : mcfg.optString("display_name", ""));
         check("is_reasoning 按规格", mcfg != null && mcfg.optBoolean("is_reasoning", false), "");
 
         // 客户端显式指定时必须优先
-        String explicit = "{\"model\":\"qmodel\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        String explicit = "{\"model\":\"qmodel_latest\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
                 + "\"max_tokens\":123,\"reasoning_effort\":\"low\"}";
         org.json.JSONObject eo = new org.json.JSONObject(
-                com.wbgateway.Gateway.buildQoderInferBody("qmodel", explicit, qs));
+                com.wbgateway.Gateway.buildQoderInferBody("qmodel_latest", explicit, qs));
         org.json.JSONObject ep = eo.optJSONObject("parameters");
         check("客户端 max_tokens 优先",
                 ep != null && ep.optInt("max_tokens", 0) == 123,
@@ -729,10 +729,10 @@ public class Verify {
                 ep == null ? "" : ep.optString("reasoning_effort", ""));
 
         // 超过模型上限要夹住
-        String tooBig = "{\"model\":\"qmodel\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        String tooBig = "{\"model\":\"qmodel_latest\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
                 + "\"max_tokens\":999999}";
         org.json.JSONObject to = new org.json.JSONObject(
-                com.wbgateway.Gateway.buildQoderInferBody("qmodel", tooBig, qs));
+                com.wbgateway.Gateway.buildQoderInferBody("qmodel_latest", tooBig, qs));
         check("超过输出上限被夹住",
                 to.optJSONObject("parameters").optInt("max_tokens", 0) == 64000,
                 String.valueOf(to.optJSONObject("parameters").optInt("max_tokens", 0)));
@@ -758,7 +758,7 @@ public class Verify {
                 "high".equals(new org.json.JSONObject(filled).optString("reasoning_effort", "")), filled);
         // 真实名也要能查到规格
         String filledByName = com.wbgateway.Gateway.fillModelParams(
-                "{\"model\":\"Qwen3.7-Plus\",\"messages\":[]}", fch, "Qwen3.7-Plus");
+                "{\"model\":\"Qwen3.7-Max\",\"messages\":[]}", fch, "Qwen3.7-Max");
         check("用真实名也能查到规格并补齐",
                 new org.json.JSONObject(filledByName).optInt("max_tokens", 0) == 64000,
                 filledByName);
@@ -772,6 +772,41 @@ public class Verify {
                 "{\"model\":\"m1\",\"messages\":[],\"temperature\":0.2,\"top_p\":0.9}", fch, "m1");
         check("不改动 temperature / top_p",
                 samp.contains("\"temperature\":0.2") && samp.contains("\"top_p\":0.9"), samp);
+
+        System.out.println();
+        System.out.println("=== 14b. Raccoon 思考档位走 extra_body.thinking（不是 reasoning_effort）===");
+        // 插件实测：放顶层会被静默忽略（连非法值都不报错），必须在 extra_body 内。
+        Channel rch = new Channel();
+        rch.id = "rc";
+        rch.loginType = com.wbgateway.LoginProviders.RACCOON;
+        com.wbgateway.ModelSpec rspec = new com.wbgateway.ModelSpec();
+        rspec.name = "GLM-5-3";
+        rspec.contextWindow = 1000000;
+        rspec.maxOutput = 100000;
+        rspec.supportsImages = true;
+        rspec.efforts.add("on");
+        rspec.efforts.add("off");
+        rspec.defaultEffort = "on";
+        rch.modelSpecs.put("sn-glm-5-3", rspec);
+
+        String rDefault = com.wbgateway.Gateway.fillModelParams(
+                "{\"model\":\"sn-glm-5-3\",\"messages\":[]}", rch, "sn-glm-5-3");
+        org.json.JSONObject rd = new org.json.JSONObject(rDefault);
+        check("Raccoon 默认档位 → extra_body.thinking.type=enabled",
+                rd.optJSONObject("extra_body") != null
+                        && "enabled".equals(rd.optJSONObject("extra_body")
+                                .optJSONObject("thinking").optString("type", "")), rDefault);
+        check("Raccoon 不发顶层 reasoning_effort",
+                !rd.has("reasoning_effort"), rDefault);
+
+        String rOff = com.wbgateway.Gateway.fillModelParams(
+                "{\"model\":\"sn-glm-5-3\",\"messages\":[],\"reasoning_effort\":\"off\"}",
+                rch, "sn-glm-5-3");
+        org.json.JSONObject ro = new org.json.JSONObject(rOff);
+        check("Raccoon off → thinking.type=disabled",
+                ro.optJSONObject("extra_body") != null
+                        && "disabled".equals(ro.optJSONObject("extra_body")
+                                .optJSONObject("thinking").optString("type", "")), rOff);
 
         System.out.println();
         System.out.println("=== 15. 局域网地址（给其他手机用）===");

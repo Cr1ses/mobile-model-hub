@@ -25,8 +25,9 @@ import java.util.List;
  * <h3>现在的策略</h3>
  *
  * <ul>
- *   <li><b>有实时目录</b>（只有 WorkBuddy 两区域）：真去拉，拉不到就如实报错；</li>
- *   <li><b>没有实时目录</b>（Qoder / ZCode / Raccoon）：**不发请求**，
+ *   <li><b>有实时目录</b>：WorkBuddy 两区域 / CodeArts / Raccoon / MiniMax ——
+ *       真去拉，拉不到按各渠道语义退回内置表并如实写明来源；</li>
+ *   <li><b>没有实时目录</b>（Qoder / ZCode）：**不发请求**，
  *       直接把内置表写进 `manualModels`，并说明「这是内置清单，未与账号权限核对」。</li>
  * </ul>
  *
@@ -121,7 +122,44 @@ public final class ModelCatalog {
         if (LoginProviders.RACCOON.equals(channel.loginType)) {
             return refreshRaccoon(channel);
         }
+        // MiniMax 有真实目录（`/mavis/api/v1/models`，带真实规格）；
+        // 拉不到才退回内置表（四个模型，含思考形态）。
+        if (LoginProviders.MINIMAX.equals(channel.loginType)) {
+            return refreshMinimax(channel);
+        }
         return refreshBuiltin(channel);
+    }
+
+    /**
+     * MiniMax 的模型刷新：先拉真实目录（含上游规格），拉不到退内置表。
+     *
+     * <p>为什么不报错：目录可能因令牌过期或区域参数变化拉不到，此时内置表
+     * （四个模型，规格与思考形态都齐）仍然可用。但提示里会写清来源，
+     * 不假装是实时结果。
+     */
+    private static RefreshResult refreshMinimax(Channel channel) {
+        LoginProviders.Catalog cat = LoginProviders.fetchMinimaxModels(channel);
+        if (!cat.ids.isEmpty()) {
+            channel.cachedModels = cat.ids;
+            channel.modelSpecs.clear();
+            channel.modelSpecs.putAll(cat.specs);
+            channel.manualModels = new ArrayList<>();
+            channel.modelsUpdatedAt = System.currentTimeMillis();
+            RefreshResult r = new RefreshResult();
+            r.ok = true;
+            r.models = cat.ids;
+            r.specCount = cat.specs.size();
+            r.source = "live";
+            r.message = "已从 MiniMax 刷新 " + cat.ids.size() + " 个模型"
+                    + (cat.specs.isEmpty() ? "" : "（含 " + cat.specs.size() + " 条规格）");
+            return r;
+        }
+        RefreshResult r = refreshBuiltin(channel);
+        if (r.ok) {
+            r.message = "没有取到 MiniMax 目录（令牌可能已过期），已用内置清单（"
+                    + r.models.size() + " 个，含真实规格）";
+        }
+        return r;
     }
 
     /**
@@ -271,30 +309,15 @@ public final class ModelCatalog {
         channel.manualModels = new ArrayList<>(builtin);
         // Qoder 的内置表带完整规格，一并写入，界面就能显示真实名与窗口
         channel.modelSpecs.clear();
-        int probed = 0;
-        int needSub = 0;
         if (LoginProviders.isQoderFamily(channel.loginType)) {
             channel.modelSpecs.putAll(LoginProviders.qoderBuiltinSpecs(channel.loginType));
-            // 逐模型**实测**：可用性会随账号额度变，静态清单靠不住。
-            // 拿到结果就写回 spec，界面据此显示「繁忙」或真实错误。
-            java.util.Map<String, QoderProbeResult> results =
-                    QoderProbe.probeAll(channel, new ArrayList<>(channel.modelSpecs.keySet()));
-            probed = results.size();
-            for (java.util.Map.Entry<String, QoderProbeResult> e : results.entrySet()) {
-                ModelSpec spec = channel.modelSpecs.get(e.getKey());
-                if (spec == null) continue;
-                QoderProbeResult res = e.getValue();
-                if (res.queued()) {
-                    spec.queued = true;
-                    spec.queuedNote = "正在排队";
-                    needSub += 1;
-                } else if (!res.usable() && res.status != QoderProbe.UNKNOWN) {
-                    // 模型不存在 / 后端故障：不标订阅，但把真实原因写进备注，
-                    // 免得用户点了失败还以为是网关的问题
-                    spec.creditNote = spec.creditNote.isEmpty()
-                            ? res.reason : spec.creditNote + "；" + res.reason;
-                }
-            }
+            // ⚠ 2026-12-15：**不再在刷新模型时逐个模型发真实推理请求**。
+            //
+            // 旧实现把 19–23 个模型串行各打一遍推理端点（无风控闸门、无间隔），
+            // 刷新一次就制造一长串密集推理请求 —— 这是风控眼里最明显的一条
+            // 模式，而它换来的只是「哪个模型当前排队」这种瞬时信息。
+            // 现在刷新回归纯本地内置表（0 网络请求）；真实可用性由实际聊天
+            // 流量经 {@link #noteTrafficResult} 校正，不再主动探测。
         } else if (LoginProviders.RACCOON.equals(channel.loginType)) {
             // Raccoon 的内置表也带倍率（x0 / x0.25 / x1 …），
             // 不写进去界面上就只剩模型 id，看不出哪个贵
@@ -308,13 +331,10 @@ public final class ModelCatalog {
         r.models = builtin;
         r.specCount = channel.modelSpecs.size();
         r.source = "builtin";
-        // Qoder 的内置表是**实测过的**（每个 id 都真打过上游），措辞要区别于
-        // 「目录里抄来的、没核对过」那种内置表 —— 否则用户会以为它不可靠。
         String why;
         if (LoginProviders.isQoderFamily(channel.loginType)) {
             why = "该渠道没有模型目录接口，已用内置清单（" + builtin.size() + " 个）"
-                    + "并逐个实测：" + probed + " 个已探测"
-                    + (needSub > 0 ? "，其中 " + needSub + " 个正在排队（繁忙）" : "");
+                    + "；为降低风控概率，刷新时不再逐个模型发推理探测";
         } else {
             why = "该渠道没有模型目录接口，已用内置清单（" + builtin.size() + " 个";
         }

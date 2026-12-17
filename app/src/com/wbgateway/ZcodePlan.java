@@ -308,12 +308,14 @@ public final class ZcodePlan {
      * 老实现只查 preview，于是「每天能领的额度」在 App 里永远显示「没有可领」。
      *
      * <p>⚠ **必须发完整的客户端身份头**（走 {@link #authHeaders}），否则会返回
-     * {@code 400 {"code":3001,"msg":"parameter error"}}。实测（2026-11-14，连测 4 次）：
-     * <pre>
-     * 完整身份头（含 X-ZCode-Agent / X-Os-Category / X-Title / HTTP-Referer）→ 200 ×4
-     * 只给版本号+User-Agent 三件套                                        → 400
-     * </pre>
-     * 所以要复用 `authHeaders`，不要为了「省事」拼一个精简头。
+     * {@code 400 {"code":3001,"msg":"parameter error"}}。实测（2026-11-14）：
+     * 只给版本号 + User-Agent 三件套会 400；带齐身份套装（桌面平台 + 时区
+     * + 语言 + Referer + X-Device-Mid）才 200。
+     *
+     * <p>⚠ 2026-12-14 按 dsh-our-free-model 调整了这套头的内容：去掉了插件
+     * 不发的 `X-ZCode-Agent` / `X-Title`，`X-Platform` / `X-Os-Category` 统一为
+     * 桌面值（`win32-x64` / `windows`）。「必须带完整套装」这条结论不变 ——
+     * 变的只是套装里具体有哪几个头。
      *
      * <p>注：这个接口**带不带 `app_version` 查询参数都能通**（两者都试过），
      * 所以真正决定成败的是**请求头是否完整**，不是查询参数。
@@ -627,7 +629,9 @@ public final class ZcodePlan {
      */
     static String[][] authHeaders(Channel channel) {
         String token = pickToken(channel);
-        String[][] id = ZcodeIdentity.headersFor(channel);
+        // 身份头 + 指纹伪装（额度 / 领取 / 横幅四条链路共用这一个出口，
+        // 所以指纹只在这里接一次就覆盖全部 —— 分别接只会漏掉某条）。
+        String[][] id = ZcodeIdentity.shapedHeadersFor(channel);
         if (token.isEmpty()) return id;
         String[][] out = new String[id.length + 1][];
         System.arraycopy(id, 0, out, 0, id.length);

@@ -27,8 +27,26 @@ public class Config implements Gateway.Store {
     private static final String KEY_GUARD_CONFIG = "guardConfig";
     /** 反封号：运行时状态（冷却 / 计数 / 事件）。必须跨重启保留。 */
     private static final String KEY_GUARD_STATE = "guardState";
+    /**
+     * 指纹伪装：全局档位（off / balanced / strict）。
+     *
+     * <p>它单独一个键而**没有**塞进 {@link #KEY_GUARD_CONFIG}：体量极小的一个字符串，
+     * 独立存可以让「网关线程每条请求都读」的路径不必解析一整段 JSON。
+     */
+    private static final String KEY_FP_MODE = "fpMode";
 
     private final SharedPreferences prefs;
+
+    /**
+     * 进程级最新实例（供不持有 Config 对象的 {@link Channel} 回写指纹身份用）。
+     *
+     * <p>为什么允许 Channel 这样反向找 Config：{@link Fingerprint#stable} 是在
+     * 请求热路径上被调的，而 {@code Channel} 本身不持有存储句柄；为了这一次
+     * 「首次生成身份」而给每个 Channel 塞一个 Context 引用，代价与收益不成比例。
+     * 界面与网关服务都各建过一个 Config、底层是同一份 SharedPreferences，
+     * 所以用哪个实例都一样。
+     */
+    private static volatile Config latest;
 
     /**
      * 渠道清单的进程级缓存。
@@ -47,6 +65,55 @@ public class Config implements Gateway.Store {
 
     public Config(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        latest = this;
+        // 把落盘的全局档位同步进 Fingerprint 的静态字段。
+        // 为什么在这里做：网关线程每请求都要读档位（热路径），不能每次都碰
+        // SharedPreferences（那是一次同步 IPC）。写入路径见 setFpMode，它两处都更新。
+        Fingerprint.setGlobalMode(prefs.getString(KEY_FP_MODE, Fingerprint.MODE_BALANCED));
+    }
+
+    // -----------------------------------------------------------------------
+    // 指纹伪装
+    // -----------------------------------------------------------------------
+
+    /** 全局指纹档位（见 {@link Fingerprint}）。 */
+    public String fpMode() {
+        return Fingerprint.normalizeMode(prefs.getString(KEY_FP_MODE, Fingerprint.MODE_BALANCED));
+    }
+
+    /**
+     * 设置全局指纹档位。
+     *
+     * <p>同步更新 {@link Fingerprint#setGlobalMode} 的静态副本，否则网关线程
+     * 要到下次构造 Config 才会看到新值 —— 表现是「切了档但请求头没变」。
+     */
+    public void setFpMode(String mode) {
+        String m = Fingerprint.normalizeMode(mode);
+        prefs.edit().putString(KEY_FP_MODE, m).commit();
+        Fingerprint.setGlobalMode(m);
+    }
+
+    /**
+     * 把某个渠道的指纹稳定身份写回存储（由 {@link Channel#fpMapSave} 调用）。
+     *
+     * <p>⚠ 走 {@link #updateChannel} 而不是整体 upsert：这是请求热路径触发的写，
+     * 而界面可能正在同时改模型开关。整体 upsert 会用旧快照覆盖用户的修改
+     * （本项目 README 里记过一次「勾了模型又要重新登录」的同类事故）。
+     *
+     * <p>找不到该渠道（例如离线验证用的内存 Store，或渠道刚被删）时静默放弃：
+     * 身份值仍然保存在内存对象上，本次运行内是一致的。
+     */
+    static void persistFingerprintValues(String channelId, java.util.Map<String, String> values) {
+        Config cfg = latest;
+        if (cfg == null || channelId == null || channelId.isEmpty() || values == null) return;
+        try {
+            cfg.updateChannel(channelId, cur -> {
+                if (cur == null) return;
+                cur.fpMap().putAll(values);
+            });
+        } catch (RuntimeException ignored) {
+            // 存储失败只影响下次启动，本次请求不受影响
+        }
     }
 
     /**

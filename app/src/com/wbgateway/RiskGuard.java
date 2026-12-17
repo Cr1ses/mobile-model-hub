@@ -435,6 +435,15 @@ public final class RiskGuard {
                 p.maxConcurrent = 3;
                 daily = 600;
                 p.backgroundGapMs = 800;
+            } else if (LoginProviders.MINIMAX.equals(type)) {
+                // MiniMax Code：OAuth 令牌 + 账号级积分，风控强度介于 ZCode 与
+                // Raccoon 之间（没观察到设备指纹类硬拦截，但有 402 额度与 429 限流）。
+                // 间隔给到 2.2 秒：它的推理端点首字节较慢，压太紧只会挤在排队里。
+                p.gapMs = 2_200;
+                p.jitterPct = 30;
+                p.maxConcurrent = 2;
+                daily = 350;
+                p.backgroundGapMs = 1_100;
             } else {
                 p.gapMs = 2_000;
                 p.jitterPct = 30;

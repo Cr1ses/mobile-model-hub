@@ -86,8 +86,21 @@ public final class Sse {
 
         /** 当前行（UTF-8 字节，不含换行符）。 */
         private final ByteArray line = new ByteArray(256);
-        /** 事件里 data 行拼接的缓冲。 */
-        private final ByteArray data = new ByteArray(512);
+
+        /**
+         * 当前事件里 `data:` 行的拼接结果。
+         *
+         * <p>绝大多数事件只有**一条** `data:` 行 —— 这时直接留住那条行的字符串，不复制；
+         * 只有多行 data 时才建 {@link StringBuilder} 拼。旧实现在这里放了一个字节缓冲：
+         * 每条 data 行都要「解码成字符串 → 再编码回字节 → 拷进缓冲」，事件结束时再
+         * 整段解码一次 —— 同一个载荷被编解码三遍。逐帧翻译的两条链路（ZCode / MiniMax）
+         * 每个事件都要走一遍这里。
+         */
+        private String dataFirst;
+        private int dataLines;
+        /** 已累计的 data 行字节数（按整行计，偏保守），只用于大小上限。 */
+        private long dataBytes;
+        private StringBuilder dataJoined;
 
         private final Event event = new Event();
 
@@ -103,13 +116,16 @@ public final class Sse {
          */
         public boolean next() throws IOException {
             event.reset();
-            data.reset();
+            dataFirst = null;
+            dataLines = 0;
+            dataBytes = 0;
+            dataJoined = null;
             boolean sawAnything = false;
             for (;;) {
                 int lineState = readLineBytes();
                 if (lineState < 0) {
                     // 流结束：把最后一个未闭合的事件交出去（可能是半帧错误信息）
-                    if (sawAnything || data.size > 0 || event.hasData) {
+                    if (sawAnything || event.hasData) {
                         flushEventData();
                         return !event.isEmpty();
                     }
@@ -140,11 +156,20 @@ public final class Sse {
                 if (text.length() >= 5 && text.regionMatches(true, 0, "data:", 0, 5)) {
                     String piece = text.substring(5);
                     if (piece.startsWith(" ")) piece = piece.substring(1);
-                    if (data.size + piece.length() + 1 > MAX_EVENT) {
+                    if (dataBytes + line.size + 1 > MAX_EVENT) {
                         throw new IOException("SSE 事件过大（超过 " + MAX_EVENT + " 字节）");
                     }
-                    if (data.size > 0) data.write('\n');
-                    data.writeUtf8(piece);
+                    dataBytes += line.size + 1;
+                    if (dataLines == 0) {
+                        dataFirst = piece;
+                    } else {
+                        if (dataJoined == null) {
+                            dataJoined = new StringBuilder(dataFirst.length() + piece.length() + 16);
+                            dataJoined.append(dataFirst);
+                        }
+                        dataJoined.append('\n').append(piece);
+                    }
+                    dataLines += 1;
                     event.hasData = true;
                     continue;
                 }
@@ -159,7 +184,8 @@ public final class Sse {
         }
 
         private void flushEventData() {
-            event.data = data.toString();
+            if (dataJoined != null) event.data = dataJoined.toString();
+            else event.data = dataFirst == null ? "" : dataFirst;
         }
 
         /**
@@ -205,7 +231,8 @@ public final class Sse {
         /** 释放缓冲（不关闭上游流 —— 由调用方负责）。 */
         public void close() {
             line.reset();
-            data.reset();
+            dataFirst = null;
+            dataJoined = null;
             eof = true;
             pos = 0;
             len = 0;
@@ -255,12 +282,6 @@ public final class Sse {
             ensure(n);
             System.arraycopy(src, off, buf, size, n);
             size += n;
-        }
-
-        void writeUtf8(String s) {
-            if (s == null || s.isEmpty()) return;
-            byte[] b = s.getBytes(StandardCharsets.UTF_8);
-            write(b, 0, b.length);
         }
 
         String toUtf8String() {

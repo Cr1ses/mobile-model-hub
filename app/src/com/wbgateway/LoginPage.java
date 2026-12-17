@@ -45,6 +45,9 @@ public final class LoginPage {
         PAGES.put(LoginProviders.RACCOON, "https://xiaohuanxiong.com/login");
         // 华为 CodeArts 的登录入口是华为云统一认证页
         PAGES.put(LoginProviders.CODEARTS, "https://codearts.huaweicloud.com/portal/login");
+        // MiniMax：设备码授权页在账号域上（会话里会带上 verification_uri_complete，
+        // 这里的根地址只在「用户想自己去官网确认账号」时用）
+        PAGES.put(LoginProviders.MINIMAX, "https://account.minimax.cn/");
     }
 
     private LoginPage() {

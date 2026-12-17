@@ -1,4 +1,5 @@
 import com.wbgateway.LoginProviders;
+import com.wbgateway.ModelSpec;
 
 /**
  * Qoder cosy 协议的验证（纯函数，不触网）。
@@ -19,6 +20,7 @@ public final class VerifyCosy {
         testPayloadOrder();
         testSignature();
         testPathSig();
+        testIdentity();
         testRegionModels();
         testSubscriptionBadge();
         testProbeClassify();
@@ -92,8 +94,8 @@ public final class VerifyCosy {
                 iCosy >= 0 && iIde >= 0 && iInfo >= 0 && iReq >= 0 && iVer >= 0, json);
         check("键序是字典序 cosyVersion < ideVersion < info < requestId < version",
                 iCosy < iIde && iIde < iInfo && iInfo < iReq && iReq < iVer, json);
-        check("cosyVersion 是 0.1.43（不是 1.1.49）",
-                json.contains("\"cosyVersion\":\"0.1.43\""), json);
+        check("cosyVersion 是 1.1.49（dsh-our-free-model 的 qoder-wasm 规格）",
+                json.contains("\"cosyVersion\":\"1.1.49\""), json);
         check("ideVersion 是空串", json.contains("\"ideVersion\":\"\""), json);
         check("version 是 v1", json.contains("\"version\":\"v1\""), json);
         check("requestId 是 UUID 形状",
@@ -144,26 +146,33 @@ public final class VerifyCosy {
                 com.wbgateway.QoderCosy.pathSigFrom("https://x.com/v1/chat"));
     }
 
-    /** 两区域的可用模型集不同（国内版反而更多）。 */
+    /**
+     * 两区域的内置兜底清单按插件 3.1.0 的 fallbackModels 分开维护：
+     * 国际版 17 条、中国版 14 条（2026-12-16 同步）。
+     */
     static void testRegionModels() {
         java.util.List<String> cn = LoginProviders.qoderUsableModels(LoginProviders.QODER_CN);
         java.util.List<String> intl = LoginProviders.qoderUsableModels(LoginProviders.QODER);
 
-        check("国内版可用 11 个（2026-11-10 实测）", cn.size() == 11, "实际 " + cn.size());
-        check("国际版可用 6 个", intl.size() == 6, "实际 " + intl.size());
-        check("国内版含 dfmodel（国际版没有）",
-                cn.contains("dfmodel") && !intl.contains("dfmodel"), cn.toString());
-        check("国内版含 gfmodel", cn.contains("gfmodel"), cn.toString());
-        check("国际版含 ultimate（国内版没有）",
-                intl.contains("ultimate") && !cn.contains("ultimate"), intl.toString());
-        check("两区域都含 qmodel/gmodel/kmodel/dmodel/mmodel",
-                cn.containsAll(java.util.Arrays.asList("qmodel", "gmodel", "kmodel", "dmodel", "mmodel"))
-                        && intl.containsAll(java.util.Arrays.asList("qmodel", "gmodel", "kmodel", "dmodel", "mmodel")),
-                "");
-        check("两区域都不含 auto（路由别名，不是模型）",
-                !cn.contains("auto") && !intl.contains("auto"), "");
-        check("两区域都不含 cmodel/smodel（后端不可用）",
-                !cn.contains("cmodel") && !intl.contains("cmodel"), "");
+        check("国际版内置清单 17 条 / 中国版 14 条", intl.size() == 17 && cn.size() == 14,
+                "cn=" + cn.size() + " intl=" + intl.size());
+        check("两区域清单不同（fallbackModels 本来就分区域）", !cn.equals(intl), "");
+
+        for (String both : new String[]{"auto", "qmodel_38max", "qfmodel", "qmodel_latest",
+                "qmodel", "dmodel", "dfmodel", "gmodel", "gfmodel", "kmodel_latest",
+                "kmodel", "mmodel"}) {
+            check("两区域都含 " + both, cn.contains(both) && intl.contains(both), "");
+        }
+        for (String intlOnly : new String[]{"ultimate", "performance", "efficient",
+                "smodel", "cmodel"}) {
+            check("国际版独有 " + intlOnly, intl.contains(intlOnly) && !cn.contains(intlOnly), "");
+        }
+        for (String cnOnly : new String[]{"q37fmodel", "gm51model"}) {
+            check("中国版独有 " + cnOnly, cn.contains(cnOnly) && !intl.contains(cnOnly), "");
+        }
+        for (String gone : new String[]{"fast", "jmodel", "mmodel_latest", "gmodel_latest"}) {
+            check("两区域都不含已移除的 " + gone, !intl.contains(gone) && !cn.contains(gone), "");
+        }
 
         check("isQoderFamily 认两个区域",
                 LoginProviders.isQoderFamily(LoginProviders.QODER)
@@ -172,13 +181,67 @@ public final class VerifyCosy {
                 !LoginProviders.isQoderFamily(LoginProviders.WB_INTL)
                         && !LoginProviders.isQoderFamily(""), "");
 
-        // 规格表要跟着可用集走
-        check("国内版规格表 12 条（11 可用 + 1 待探测候选）",
-                LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).size() == 12,
-                "实际 " + LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).size());
-        check("国际版规格表 14 条（6 可用 + 8 需订阅）",
-                LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER).size() == 14,
-                "实际 " + LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER).size());
+        // 规格表要逐区域覆盖各自的清单
+        java.util.Map<String, ModelSpec> cnSpecs = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN);
+        java.util.Map<String, ModelSpec> intlSpecs = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER);
+        int missing = 0;
+        for (String id : cn) {
+            if (!cnSpecs.containsKey(id)) missing += 1;
+        }
+        for (String id : intl) {
+            if (!intlSpecs.containsKey(id)) missing += 1;
+        }
+        check("两区域规格表都覆盖清单里的每个 id", missing == 0, "缺 " + missing + " 条");
+        check("两区域规格表各自与清单同大小", cnSpecs.size() == cn.size() && intlSpecs.size() == intl.size(),
+                "cn=" + cnSpecs.size() + " intl=" + intlSpecs.size());
+    }
+
+    /** Qoder 的客户端身份常量：必须与 dsh-our-free-model 的 qoder-wasm 一致。 */
+    static void testIdentity() {
+        // 2026-12-14 按插件 qoder-product.ts / qoder-wasm.ts 对齐。
+        // 旧值 0.1.43 / 10 / 1.1.69 是「浏览器插件」身份；插件实际声称 CLI。
+        check("cosyVersion 是 1.1.49（插件 WASM 规格）",
+                "1.1.49".equals(com.wbgateway.QoderCosy.COSY_VERSION),
+                com.wbgateway.QoderCosy.COSY_VERSION);
+        check("cosy-clienttype 是 5（CLI，不是插件版的 10）",
+                "5".equals(com.wbgateway.QoderCosy.COSY_CLIENT_TYPE),
+                com.wbgateway.QoderCosy.COSY_CLIENT_TYPE);
+        check("cosy-version 头是 1.1.49",
+                "1.1.49".equals(com.wbgateway.QoderCosy.COSY_VERSION_HEADER),
+                com.wbgateway.QoderCosy.COSY_VERSION_HEADER);
+        check("cosy-business-product 是 cli（不是 ide）",
+                "cli".equals(com.wbgateway.QoderCosy.COSY_BUSINESS_PRODUCT),
+                com.wbgateway.QoderCosy.COSY_BUSINESS_PRODUCT);
+        // 路径不能带 Encode=1：插件是 WASM 的 prepareAuthRequest 直接发
+        // `GET /algo/api/v2/model/list`，没有该 query。
+        check("模型目录路径不含 Encode=1（插件不带该 query）",
+                !com.wbgateway.QoderCosy.MODEL_LIST_PATH.contains("Encode"),
+                com.wbgateway.QoderCosy.MODEL_LIST_PATH);
+        check("模型目录路径是 /algo/api/v2/model/list",
+                com.wbgateway.QoderCosy.MODEL_LIST_PATH.startsWith("/algo/api/v2/model/list"),
+                com.wbgateway.QoderCosy.MODEL_LIST_PATH);
+        // 2026-12-15 用真实 WASM 输出核实：machinetype 恒 "5"、machinetoken == machineid；
+        // data-policy 是 disagree（插件 dataPolicyAgreed 默认 false）。
+        check("cosy-machinetype 固定为 5（WASM 输出，不是指纹派生值）",
+                "5".equals(com.wbgateway.QoderCosy.COSY_MACHINE_TYPE),
+                com.wbgateway.QoderCosy.COSY_MACHINE_TYPE);
+        check("cosy-data-policy 是 disagree（插件默认 dataPolicyAgreed=false）",
+                "disagree".equals(com.wbgateway.QoderCosy.COSY_DATA_POLICY),
+                com.wbgateway.QoderCosy.COSY_DATA_POLICY);
+        // deriveMachineId 必须稳定、不等于种子、与旧指纹 fp[0] 同值
+        String d1 = com.wbgateway.QoderCosy.deriveMachineId("user-1");
+        String d2 = com.wbgateway.QoderCosy.deriveMachineId("user-1");
+        check("machineId 派生是稳定的", d1.equals(d2), d1);
+        check("machineId 不直接等于 uid（不能拿 uid 冒充机器）",
+                !"user-1".equals(d1) && d1.length() == 32, d1);
+        boolean sameAsOldFp = false;
+        try {
+            sameAsOldFp = com.wbgateway.QoderCosy.fingerprint("user-1")[0].equals(d1);
+        } catch (Exception ignore) {
+        }
+        check("machineId 与旧 fingerprint()[0] 一致", sameAsOldFp, "");
+        String rnd = com.wbgateway.QoderCosy.deriveMachineId("");
+        check("种子为空时退回随机 UUID，而不是空串", rnd.length() >= 32, rnd);
     }
 
     /** 「需订阅」标注 + 探测分类：字段、文案、判定顺序都要对。 */
@@ -206,8 +269,10 @@ public final class VerifyCosy {
         int cnStatic = 0;
         for (com.wbgateway.ModelSpec s : cn.values()) if (s.queued) cnStatic++;
         check("国内版规格表不带静态繁忙标记（由探测写）", cnStatic == 0, "实际 " + cnStatic);
-        check("国内版清单含 qmodel", cn.containsKey("qmodel"), "");
-        check("国内版清单含 smodel（实测可用）", cn.containsKey("smodel"), "");
+        check("国内版清单含 qmodel_latest", cn.containsKey("qmodel_latest"), "");
+        check("国内版清单不含 smodel（插件 CN fallback 没有它）", !cn.containsKey("smodel"), "");
+        check("国内版清单含 q37fmodel / gm51model（3.1.0 新增区域独有）",
+                cn.containsKey("q37fmodel") && cn.containsKey("gm51model"), "");
 
         java.util.Map<String, com.wbgateway.ModelSpec> intl =
                 LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER);
@@ -216,8 +281,8 @@ public final class VerifyCosy {
         check("国际版规格表不带静态繁忙标记", intlStatic == 0, "实际 " + intlStatic);
 
         // 共享模板不能被污染
-        com.wbgateway.ModelSpec a1 = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).get("qmodel");
-        com.wbgateway.ModelSpec a2 = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).get("qmodel");
+        com.wbgateway.ModelSpec a1 = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).get("kmodel");
+        com.wbgateway.ModelSpec a2 = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).get("kmodel");
         check("两次调用各持独立副本", a1 != a2, "");
 
         // 序列化往返

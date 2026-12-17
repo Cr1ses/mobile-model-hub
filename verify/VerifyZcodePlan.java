@@ -188,21 +188,36 @@ public class VerifyZcodePlan {
                 "failed".equals(out.kind) && out.message.contains("名额"), out.message);
 
         System.out.println();
-        System.out.println("=== 7. 身份头：三条链路必须发同一套 ===");
-        String[][] hdrs = ZcodeIdentity.headers("3.18.2", "11111111-2222-4333-8444-555555555555");
+        System.out.println("=== 7. 身份头：三条链路必须发同一套（按 dsh-our-free-model 规格）===");
+        String[][] hdrs = ZcodeIdentity.headers("3.14.3", "11111111-2222-4333-8444-555555555555");
         java.util.Map<String, String> map = new java.util.HashMap<>();
         for (String[] h : hdrs) map.put(h[0], h[1]);
         check("有 X-Device-Mid（缺它会被判非官方客户端）",
                 "11111111-2222-4333-8444-555555555555".equals(map.get("X-Device-Mid")),
                 String.valueOf(map.get("X-Device-Mid")));
-        check("有 X-ZCode-Agent", "glm".equals(map.get("X-ZCode-Agent")),
+        // 插件 buildZcodeHeaders 里**没有** X-ZCode-Agent / X-Title ——
+        // 旧实现多发的两个头已按插件规格移除。
+        check("不再发插件没有的 X-ZCode-Agent", !map.containsKey("X-ZCode-Agent"),
                 String.valueOf(map.get("X-ZCode-Agent")));
-        check("有 X-Os-Category", map.containsKey("X-Os-Category"), "");
-        check("User-Agent 带版本", "ZCode/3.18.2".equals(map.get("User-Agent")),
+        check("不再发插件没有的 X-Title", !map.containsKey("X-Title"),
+                String.valueOf(map.get("X-Title")));
+        check("有 X-Os-Category", "windows".equals(map.get("X-Os-Category")),
+                String.valueOf(map.get("X-Os-Category")));
+        check("User-Agent 带版本", "ZCode/3.14.3".equals(map.get("User-Agent")),
                 String.valueOf(map.get("User-Agent")));
-        check("X-Platform 是 android-arm64", "android-arm64".equals(map.get("X-Platform")),
+        check("X-Platform 是 win32-x64（插件 zcodePlatformKey 的桌面值）",
+                "win32-x64".equals(map.get("X-Platform")),
                 String.valueOf(map.get("X-Platform")));
-        check("设置里关掉后允许不带设备头", ZcodeIdentity.headers("3.18.2", "").length < hdrs.length, "");
+        check("HTTP-Referer 不带尾部斜杠（插件 ZCODE_ORIGIN 原值）",
+                "https://zcode.z.ai".equals(map.get("HTTP-Referer")),
+                String.valueOf(map.get("HTTP-Referer")));
+        check("时区固定 Asia/Shanghai（插件固定值）",
+                "Asia/Shanghai".equals(map.get("X-Client-Timezone")),
+                String.valueOf(map.get("X-Client-Timezone")));
+        check("带 anthropic-version（插件 buildZcodeHeaders 同款）",
+                "2023-06-01".equals(map.get("anthropic-version")),
+                String.valueOf(map.get("anthropic-version")));
+        check("设置里关掉后允许不带设备头", ZcodeIdentity.headers("3.14.3", "").length < hdrs.length, "");
 
         System.out.println();
         System.out.println("=== 8. 设备标识：UUIDv4 且稳定 ===");
@@ -304,24 +319,27 @@ public class VerifyZcodePlan {
         }
 
         System.out.println();
-        System.out.println("=== 14. configs 接口不能带 android 平台头（否则 3001）===");
-        // 实测：client/configs 对 X-Platform: android-arm64 返回
-        // 400 {"code":3001,"msg":"parameter error"}，只认桌面平台或不传。
-        // 这条如果写错，症状是「模型清单为空、验证码参数读不到」，
-        // 且完全看不出是平台头的问题 —— 所以必须钉住。
+        System.out.println("=== 14. configs 接口的平台头（按 dsh-our-free-model 规格）===");
+        // 2026-12-14 按插件对齐：configs 走 buildZcodeHeaders，带桌面平台头
+        // （win32-x64）。旧实现「不带该头」是为了绕开手机 android 平台被判 3001
+        // 的权宜之计，平台统一到桌面后不再需要。
         String[][] cfgH = com.wbgateway.ZcodeIdentity.configsHeaders();
-        boolean hasPlatform = false;
+        check("configs 头带 X-Platform（插件同款）", hasHeader(cfgH, "X-Platform"), "");
+        boolean cfgPlatformDesktop = false;
         for (String[] h : cfgH) {
-            if ("X-Platform".equalsIgnoreCase(h[0])) hasPlatform = true;
+            if ("X-Platform".equalsIgnoreCase(h[0]) && "win32-x64".equals(h[1])) {
+                cfgPlatformDesktop = true;
+            }
         }
-        check("configs 头里没有 X-Platform", !hasPlatform, "有就会 3001");
+        check("configs 的 X-Platform 是 win32-x64（桌面值，不会再 3001）",
+                cfgPlatformDesktop, "桌面平台上游接受");
         check("configs 头里带版本号", hasHeader(cfgH, "X-ZCode-App-Version"), "");
         check("configs 头里带 User-Agent", hasHeader(cfgH, "User-Agent"), "");
 
-        // 而聊天/额度用的 headers() **必须**带 X-Platform（那是设备真实身份）
-        String[][] genH = com.wbgateway.ZcodeIdentity.headers("3.18.2", "");
+        // 聊天/额度用的 headers() 也带同一个 X-Platform
+        String[][] genH = com.wbgateway.ZcodeIdentity.headers("3.14.3", "");
         check("聊天/额度头里有 X-Platform", hasHeader(genH, "X-Platform"),
-                "这是设备真实身份，必须如实上报");
+                "与 configs 同一套桌面身份");
 
         System.out.println();
         System.out.println("=== 15. 横幅活动（marketing/touch）才是每日额度的来源 ===");

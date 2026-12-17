@@ -234,15 +234,41 @@ public class VerifyCodeArts {
                 com.wbgateway.GatewayProbe.chatBase(unknown).isEmpty(), "");
 
         Map<String, ModelSpec> models = LoginProviders.codeartsBuiltinSpecs();
-        check("内置 9 个模型", models.size() == 9, "共 " + models.size() + " 个");
-        check("含 glm-5.3-flash", models.containsKey("glm-5.3-flash"), "");
-        check("含 deepseek-v4.1-flash", models.containsKey("deepseek-v4.1-flash"), "");
-        check("含 openpangu", models.containsKey("openpangu-2.0-pro"), "");
+        check("内置 9 个模型（2026-12-16 上游实时目录）", models.size() == 9,
+                "共 " + models.size() + " 个");
+        for (String id : new String[]{"deepseek-v4.1-flash-1017", "GLM-5.2",
+                "glm-5.2-sft-harmony", "glm-5.3", "glm-5.3-flash", "kimi-k3",
+                "kimi-k3.1-pro", "openpangu-2.1-pro", "speed"}) {
+            check("含 " + id, models.containsKey(id), "");
+        }
+        for (String gone : new String[]{"GLM-5.1", "GLM-5", "deepseek-v4.1-flash",
+                "openpangu-2.0-pro"}) {
+            check("旧快照的 " + gone + " 已不在当前目录", !models.containsKey(gone), "");
+        }
         ModelSpec glm = models.get("GLM-5.2");
         check("GLM-5.2 上下文 202752", glm != null && glm.contextWindow == 202752,
                 glm == null ? "" : String.valueOf(glm.contextWindow));
         check("模型有可读名（不是内部 id）",
                 glm != null && "GLM-5.2".equals(glm.name), glm == null ? "" : glm.name);
+        ModelSpec ds1017 = models.get("deepseek-v4.1-flash-1017");
+        check("deepseek-v4.1-flash-1017 上下文 1M / 输出 65536 / 支持图片 / 倍率 x0.18",
+                ds1017 != null && ds1017.contextWindow == 1048576
+                        && ds1017.maxOutput == 65536 && ds1017.supportsImages
+                        && "x0.18".equals(ds1017.creditRate), "");
+        check("deepseek-v4.1-flash-1017 思考档位 low/high/max，默认 high",
+                ds1017 != null && ds1017.efforts.size() == 3
+                        && "high".equals(ds1017.defaultEffort), "");
+        ModelSpec harmony = models.get("glm-5.2-sft-harmony");
+        check("glm-5.2-sft-harmony 名称 / 窗口 / 不支持图片",
+                harmony != null && "GLM-5.2-ArkTS-SPARK".equals(harmony.name)
+                        && harmony.contextWindow == 202752
+                        && harmony.maxOutput == 65535 && !harmony.supportsImages, "");
+        ModelSpec pangu = models.get("openpangu-2.1-pro");
+        check("openpangu-2.1-pro 上下文 512K、不支持图片",
+                pangu != null && pangu.contextWindow == 524288 && !pangu.supportsImages, "");
+        ModelSpec speed = models.get("speed");
+        check("speed 是「智速模式」且无思考档位",
+                speed != null && "智速模式".equals(speed.name) && speed.efforts.isEmpty(), "");
 
         System.out.println();
         System.out.println("=== 6. 支持矩阵 ===");

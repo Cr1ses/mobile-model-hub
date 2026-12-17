@@ -39,6 +39,11 @@ public final class ChannelLoginProbe {
         return ChannelLogin.readTimestamp(raw);
     }
 
+    /** 与 {@link ChannelLogin#randomHex64()} 同一实现（ZCode flowSecret / Raccoon 的 code）。 */
+    public static String randomHex64() {
+        return ChannelLogin.randomHex64();
+    }
+
     /**
      * 把某个渠道的 `openApiBase` 临时指到假上游。
      *

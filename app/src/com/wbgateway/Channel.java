@@ -137,6 +137,19 @@ public class Channel {
      * （表现为 403 Signature invalid）。
      */
     public volatile String uid = "";
+    /**
+     * Qoder 的 jobToken 换来的 `jt-…` 令牌（cosy 身份里的 `security_oauth_token`）。
+     *
+     * <p>为什么必须单独存：cosy 的 Bearer 载荷里那段**加密身份**要求
+     * `security_oauth_token` 是 jobToken 交换的产物。直接把 PAT 放进去会被
+     * 上游判成「登录态过期」，回 `{"code":"105","message":"Login expired"}`
+     * —— 签名完全正确，所以看不出是令牌类型错了。
+     *
+     * <p>详见 {@code Gateway.ensureQoderOauthToken}。
+     */
+    public volatile String qoderOauthToken = "";
+    /** 上面的 `jt-…` 令牌的过期时间（毫秒时间戳，0 表示未知）。 */
+    public volatile long qoderOauthExpiresAt = 0L;
     /** refresh_token 自身的过期时间（毫秒时间戳，0 表示未知）。 */
     public long refreshExpiresAt = 0L;
     /** ZCode 的 zcode JWT（与业务 access_token 分开存）。 */
@@ -156,6 +169,21 @@ public class Channel {
     public volatile String deviceMid = "";
     /** Raccoon 的组织标识（个人账号为空串，但客户端总是发这个头）。 */
     public String officeIdentity = "";
+    /**
+     * Raccoon 的设备标识（`X-Client-Device-ID`）。
+     *
+     * <p>⚠ 2026-12-14 按 dsh-our-free-model 复核：插件里 Raccoon 的凭据
+     * **没有** `device_id` 字段（只有 TRAE 那套渠道有），所以
+     * `raccoonHeaders()` 实际永远不会发这个头，聊天链路更是明确不发。
+     * 本字段保留只为两件事：① 老版本曾写入过该值，读回时不能丢；
+     * ② 若将来上游真的下发设备标识，改一处就能接上。
+     * **当前不会发出去**（{@code requestRaccoon} 收到空串即跳过）。
+     *
+     * <p>为什么单独一个字段而不是复用 {@code deviceMid}：两者属于**不同上游**
+     * 的设备体系（ZCode 发 `X-Device-Mid`、Raccoon 发 `X-Client-Device-ID`），
+     * 若共用同一个值，两个上游之间就多了一条可关联的标记。
+     */
+    public volatile String raccoonDeviceId = "";
     /**
      * CodeArts 的会话标识（`Chat-Id` / `Session-Id`）。
      *
@@ -183,6 +211,50 @@ public class Channel {
      * 到点直接拒绝，不再向上游发任何请求。
      */
     public int guardDailyCap = 0;
+
+    // —— 指纹伪装（见 Fingerprint）——
+    /**
+     * 单渠道指纹档位：空串 = 跟随全局；{@code off} / {@code balanced} / {@code strict}。
+     *
+     * <p>为什么允许单渠道覆盖：七个上游对「客户端身份」的松紧程度差得很远 ——
+     * 自填 API Key 的代理型上游连 UA 都不看，而 WorkBuddy 少一个会话头就回
+     * 11128。用一把全局开关要么在严的上游不够、要么在松的上游多此一举。
+     */
+    public volatile String fpMode = "";
+
+    /**
+     * 指纹需要**跨请求稳定**的那些值（键 → 值，随渠道一起落盘）。
+     *
+     * <p>里面通常只有 {@code install} / {@code session} / {@code uabuild} 几个键，
+     * 由 {@link Fingerprint#stable} 首次生成后永远复用。
+     *
+     * <p>为什么必须落盘：上游按「同一个令牌是否来自同一台设备」判风险。
+     * 逐请求随机会让同一个账号看起来在每台设备上各出现一次 —— 这正是
+     * ZCode {@code 3012 unusual activity} 的触发条件，本项目为这个坑付过代价
+     * （见 {@link #deviceMid} 的注释）。所以这里存的是**身份**，不是缓存。
+     */
+    private java.util.Map<String, String> fpValues = new java.util.LinkedHashMap<String, String>();
+
+    /** 取指纹稳定值的可写视图（{@link Fingerprint#stable} 用；回写由 {@link #fpMapSave} 负责）。 */
+    java.util.Map<String, String> fpMap() {
+        if (fpValues == null) fpValues = new java.util.LinkedHashMap<String, String>();
+        return fpValues;
+    }
+
+    /**
+     * 把指纹稳定值写回存储。
+     *
+     * <p>⚠ 这些值一旦下次启动重新随机，上游看到的就是「换了一台设备」。所以必须
+     * 立即落盘（走 {@link Config#persistFingerprintValues}）。
+     *
+     * <p>热路径代价：只有某个键**首次生成**时才会走到落盘，之后每次都是纯内存读 ——
+     * 也就是说每条聊天请求不会因此多一次磁盘写。
+     */
+    void fpMapSave(java.util.Map<String, String> values) {
+        if (values == null) return;
+        fpValues = values;
+        Config.persistFingerprintValues(id, new java.util.LinkedHashMap<String, String>(values));
+    }
 
     // —— 华为 CodeArts（华为云临时凭据 + AK/SK 签名）——
     //
@@ -526,16 +598,35 @@ public class Channel {
             o.put("enterpriseId", enterpriseId);
             o.put("machineId", machineId);
             if (!uid.isEmpty()) o.put("uid", uid);
+            if (!qoderOauthToken.isEmpty()) {
+                o.put("qoderOauthToken", qoderOauthToken);
+                o.put("qoderOauthExpiresAt", qoderOauthExpiresAt);
+            }
             o.put("refreshExpiresAt", refreshExpiresAt);
             o.put("zcodeJwt", zcodeJwt);
             if (!deviceMid.isEmpty()) o.put("deviceMid", deviceMid);
             o.put("officeIdentity", officeIdentity);
+            if (raccoonDeviceId != null && !raccoonDeviceId.isEmpty()) {
+                o.put("raccoonDeviceId", raccoonDeviceId);
+            }
             if (!sessionId.isEmpty()) {
                 o.put("sessionId", sessionId);
                 o.put("sessionAt", sessionAt);
             }
             if (!guardLevel.isEmpty()) o.put("guardLevel", guardLevel);
             if (guardDailyCap != 0) o.put("guardDailyCap", guardDailyCap);
+            // 指纹：档位 + 稳定身份值（install / session / uabuild）。
+            // 空值不写，保持老配置的体积。
+            if (fpMode != null && !fpMode.isEmpty()) o.put("fpMode", fpMode);
+            if (fpValues != null && !fpValues.isEmpty()) {
+                JSONObject fp = new JSONObject();
+                for (java.util.Map.Entry<String, String> e : fpValues.entrySet()) {
+                    if (e.getKey() == null || e.getValue() == null) continue;
+                    if (e.getValue().trim().isEmpty()) continue;
+                    fp.put(e.getKey(), e.getValue().trim());
+                }
+                if (fp.length() > 0) o.put("fp", fp);
+            }
             // 拖拽排出来的名次；没排过就不写（保持老配置的体积）
             if (order > ChannelOrder.UNSET) o.put("order", order);
             // CodeArts：临时凭据 + DPoP 私钥（续期必需，丢了得重新登录）
@@ -547,6 +638,27 @@ public class Channel {
         } catch (Exception ignored) {
         }
         return o;
+    }
+
+    /**
+     * 是否是**已下线**的 Qoder 基址。
+     *
+     * <h3>为什么需要这条判断</h3>
+     *
+     * Qoder 曾提供过一个公开的 OpenAI 兼容端点 `api2-v2.qoder.sh/model/v1`，
+     * 网关据此把它写进了国际版渠道的 `baseUrl`。2026-12-05 复核时该域名
+     * **已经解析不到任何 A 记录**（NXDOMAIN）——请求连 TCP 都建不起来。
+     *
+     * <p>而 `baseUrl` 是**落库**的：老用户的渠道里永远留着这个死域名，
+     * 升级 App 也不会自动变。症状是「登录状态好好的，一聊天就超时」，
+     * 报错文本只说「无法连接」，完全指不到这个字段。所以读入时改写。
+     *
+     * @param baseUrl 渠道里存的基址
+     * @return true 表示需要改写成当前的合法基址
+     */
+    static boolean isRetiredQoderBase(String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) return false;
+        return baseUrl.contains("api2-v2.qoder.sh");
     }
 
     public static Channel fromJson(JSONObject o) {
@@ -581,14 +693,29 @@ public class Channel {
         c.enterpriseId = o.optString("enterpriseId", "");
         c.machineId = o.optString("machineId", "");
         c.uid = o.optString("uid", "");
+        c.qoderOauthToken = o.optString("qoderOauthToken", "");
+        c.qoderOauthExpiresAt = o.optLong("qoderOauthExpiresAt", 0L);
         c.refreshExpiresAt = o.optLong("refreshExpiresAt", 0L);
         c.zcodeJwt = o.optString("zcodeJwt", "");
         c.deviceMid = o.optString("deviceMid", "");
         c.officeIdentity = o.optString("officeIdentity", "");
+        c.raccoonDeviceId = o.optString("raccoonDeviceId", "");
         c.sessionId = o.optString("sessionId", "");
         c.sessionAt = o.optLong("sessionAt", 0L);
         c.guardLevel = o.optString("guardLevel", "");
         c.guardDailyCap = o.optInt("guardDailyCap", 0);
+        c.fpMode = o.optString("fpMode", "");
+        JSONObject fp = o.optJSONObject("fp");
+        if (fp != null) {
+            java.util.Iterator<String> fpKeys = fp.keys();
+            while (fpKeys.hasNext()) {
+                String k = fpKeys.next();
+                String v = fp.optString(k, "");
+                if (k != null && v != null && !v.trim().isEmpty()) {
+                    c.fpMap().put(k, v.trim());
+                }
+            }
+        }
         c.order = o.optInt("order", ChannelOrder.UNSET);
         c.accessKeyId = o.optString("accessKeyId", "");
         c.secretAccessKey = o.optString("secretAccessKey", "");
@@ -600,6 +727,17 @@ public class Channel {
         // 读到时就补上，用户不用重新登录。
         if (c.baseUrl.isEmpty()) {
             c.baseUrl = LoginProviders.chatBaseFor(c.loginType);
+        }
+        // 迁移：**已下线的 Qoder 国际版公开端点**。
+        //
+        // 老版本把 `https://api2-v2.qoder.sh/model/v1` 写进了渠道的 baseUrl。
+        // 该域名 2026-12-05 已无 A 记录（NXDOMAIN），留着它等于让每条请求
+        // 发往一个不存在的域名 —— 症状是「登录成功、一聊天就超时」，
+        // 而且报错文本只会说「无法连接」，指不到这个字段。
+        // 读到旧值时改写成当前的合法基址，用户不必重新登录。
+        if (LoginProviders.isQoderFamily(c.loginType) && isRetiredQoderBase(c.baseUrl)) {
+            c.baseUrl = LoginProviders.chatBaseFor(c.loginType);
+            c.lastError = "已自动修正 Qoder 基址（旧端点 api2-v2.qoder.sh 已下线）";
         }
         // 迁移：Qoder 的 `uid` 字段是后加的，老渠道没存 —— 读到时尽力补。
         //

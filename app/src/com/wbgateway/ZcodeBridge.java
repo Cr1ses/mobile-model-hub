@@ -316,23 +316,37 @@ public final class ZcodeBridge {
             + "evidence actually supports that specific diagnosis before acting on it.";
 
     /**
-     * 环境段：只有 model / platform 随请求变化，其余尽量稳定。
+     * 环境段：与 dsh-our-free-model channel-pack 的 {@code buildEnvironmentSection}
+     * 逐行对齐（2026-12-14）。
      *
-     * <p>为什么不写真实工作目录：网关跑在手机上，没有「工作目录」这个概念；
-     * 而官方客户端这里是一个绝对路径 —— 写个常量路径比留空更像官方形状，
-     * 且不泄露任何本机信息。
+     * <p>插件把它拼成：
+     * <pre>
+     * # Environment
+     * You have been invoked in the following environment:
+     *  - Primary working directory: …
+     *  - Is a git repository: no
+     *  - Platform: win32
+     *  - Shell: powershell
+     *  - OS Version: win32 x64
+     *  - You are powered by the model named zcode/&lt;model&gt;.
+     * </pre>
+     * 旧实现缺「Is a git repository」与句末的句点，且平台随设备系统（android 上
+     * 会落到 linux）—— 既然身份头已统一到桌面 win32，正文里再自称 linux 会
+     * 与头自相矛盾。
+     *
+     * <p>工作目录用固定的 Windows 用户目录（插件是 {@code process.cwd()}）：
+     * 网关跑在手机上，没有「工作目录」这个概念，写个常量路径不泄露本机信息。
      */
     private static String environmentSection(String model) {
-        String safeModel = model == null || model.isEmpty() ? "glm-5.3" : model;
-        String platform = System.getProperty("os.name", "");
-        boolean windows = platform.toLowerCase(java.util.Locale.US).contains("win");
+        String safeModel = model == null || model.isEmpty() ? "glm-5.3-flash" : model;
         return "# Environment\n"
                 + "You have been invoked in the following environment:\n"
-                + " - Primary working directory: /workspace\n"
-                + " - Platform: " + (windows ? "win32" : "linux") + "\n"
-                + " - Shell: " + (windows ? "powershell" : "bash") + "\n"
-                + " - OS Version: " + (windows ? "win32 amd64" : "linux amd64") + "\n"
-                + " - You are powered by the model named zcode/" + safeModel;
+                + " - Primary working directory: C:\\Users\\user\n"
+                + " - Is a git repository: no\n"
+                + " - Platform: win32\n"
+                + " - Shell: powershell\n"
+                + " - OS Version: win32 x64\n"
+                + " - You are powered by the model named zcode/" + safeModel + ".";
     }
 
     /**
@@ -1156,6 +1170,13 @@ public final class ZcodeBridge {
      */
     static boolean appendChunk(StringBuilder out, String id, long created, String model,
                                JSONObject delta, String finishReason, boolean streamDone) {
+        // 快路径：纯正文增量直接拼帧，不再「建 4 个 JSONObject 再整棵序列化」。
+        // 输出与下面的通用路径在 Android 上逐字节一致（见 ChunkFrames）。
+        if (ChunkFrames.isPlainContentDelta(delta)) {
+            ChunkFrames.appendContentDelta(out, id, created, model,
+                    (String) delta.opt("content"), finishReason);
+            return true;
+        }
         try {
             JSONObject choice = new JSONObject();
             choice.put("index", 0);

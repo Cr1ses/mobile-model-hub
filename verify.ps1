@@ -121,6 +121,21 @@ Write-Host "=== 15/15 传输层加固（CL+TE / 重复 CL / CORS 预检 / 无 CL
 & java -cp $OUT VerifyHttp
 if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
+Write-Host ""
+Write-Host "=== 16/16 MiniMax 渠道（请求/响应/SSE 转换 · 思考形态三分 · 设备码登录）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyMinimax
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
+Write-Host "=== 18/18 热路径（只解析/序列化一次 · 正文帧直接拼 · SSE 单行 data · 配置拉取退避）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyHot
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
+Write-Host ""
+Write-Host "=== 19/19 指纹伪装（每渠道画像 · 只补不改 · 自洽诊断 · 稳定身份）===" -ForegroundColor Cyan
+& java -cp $OUT VerifyFingerprint
+if ($LASTEXITCODE -ne 0) { $failed += 1 }
+
 Write-Host "=== 11/11 二维码编码器 ===" -ForegroundColor Cyan
 $env:WB_CLASSES = $OUT
 if (-not $env:WB_QRCODE_MODULE) {

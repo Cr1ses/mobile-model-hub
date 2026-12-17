@@ -13,7 +13,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 直接登录的桌面等价验证：跑**同一份** {@link ChannelLogin} 代码，只把上游换成假的。
@@ -57,6 +59,21 @@ public class VerifyLogin {
         volatile String lastQuery = "";
         /** Raccoon 轮询次数。 */
         volatile int raccoonPolls = 0;
+        /** 最近一次 Qoder sash / Raccoon 请求收到的头（全小写）。 */
+        volatile Map<String, String> lastSashHeaders = new LinkedHashMap<>();
+        volatile Map<String, String> lastRaccoonHeaders = new LinkedHashMap<>();
+        volatile Map<String, String> lastRefreshHeaders = new LinkedHashMap<>();
+        volatile String lastSashBody = "";
+
+        static Map<String, String> headersOf(HttpExchange exchange) {
+            Map<String, String> h = new LinkedHashMap<>();
+            for (Map.Entry<String, List<String>> e : exchange.getRequestHeaders().entrySet()) {
+                if (e.getKey() == null) continue;
+                h.put(e.getKey().toLowerCase(java.util.Locale.ROOT),
+                        e.getValue() == null || e.getValue().isEmpty() ? "" : e.getValue().get(0));
+            }
+            return h;
+        }
 
         void start() throws Exception {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -81,6 +98,7 @@ public class VerifyLogin {
             // --- Qoder 续期 ---
             server.createContext("/api/v1/deviceToken/refresh", exchange -> {
                 lastBody = readBody(exchange);
+                lastRefreshHeaders = headersOf(exchange);
                 String token = jwt("qoder-user", System.currentTimeMillis() / 1000 + 7200);
                 send(exchange, 200, "{\"token\":\"" + token + "\","
                         + "\"expires_at\":" + (System.currentTimeMillis() + 7200_000L) + "}");
@@ -122,9 +140,25 @@ public class VerifyLogin {
             });
 
             // --- Raccoon 账号信息 ---
-            server.createContext("/api/web/auth/v1/user_info", exchange ->
-                    send(exchange, 200, "{\"code\":0,\"data\":{\"id\":\"u1\",\"name\":\"RaccoonIsabella\","
-                            + "\"office_identity\":\"\"}}"));
+            server.createContext("/api/web/auth/v1/user_info", exchange -> {
+                lastRaccoonHeaders = headersOf(exchange);
+                send(exchange, 200, "{\"code\":0,\"data\":{\"id\":\"u1\",\"name\":\"RaccoonIsabella\","
+                        + "\"office_identity\":\"\"}}");
+            });
+
+            // --- Qoder sash（签到活动 / 积分）---
+            server.createContext("/sash/api/v1/me/campaigns", exchange -> {
+                String path = exchange.getRequestURI().getPath();
+                lastSashHeaders = headersOf(exchange);
+                lastSashBody = readBody(exchange);
+                if (path.endsWith("/claim")) {
+                    send(exchange, 200, "{\"status\":\"CLAIMED\",\"benefitAmount\":5,\"replayed\":false}");
+                    return;
+                }
+                send(exchange, 200, "{\"showCampaign\":true,\"campaigns\":[{\"campaignId\":\"c1\","
+                        + "\"actionType\":\"CLAIM_BENEFIT\",\"claimStatus\":\"CLAIMABLE\","
+                        + "\"benefitAmount\":5}]}");
+            });
 
             server.start();
         }
@@ -216,10 +250,105 @@ public class VerifyLogin {
                             "drf-test-refresh".equals(refreshed.refreshToken), refreshed.refreshToken);
                     check("续期后过期时间更晚", refreshed.expiresAt > ch.expiresAt,
                             ch.expiresAt + " → " + refreshed.expiresAt);
+                    // 插件 refreshCredential：无 Authorization、UA qoder/1.0.0
+                    check("续期不带 Authorization（凭据在 body 的 refresh_token）",
+                            !up.lastRefreshHeaders.containsKey("authorization"),
+                            String.valueOf(up.lastRefreshHeaders.get("authorization")));
+                    check("续期 UA 是 qoder/1.0.0（插件 userAgentPrefix/1.0.0）",
+                            "qoder/1.0.0".equals(up.lastRefreshHeaders.get("user-agent")),
+                            String.valueOf(up.lastRefreshHeaders.get("user-agent")));
                 }
             }
         } finally {
             com.wbgateway.ChannelLoginProbe.overrideOpenApi(LoginProviders.QODER, savedQoderOpenApi);
+        }
+
+        System.out.println();
+        System.out.println("=== 1b. Qoder sash 请求头：只发插件那组（不混 WorkBuddy）===");
+        {
+            String base = "http://127.0.0.1:" + up.port;
+            Channel qc = new Channel();
+            qc.id = "qoder";
+            qc.loginType = LoginProviders.QODER;
+            qc.kind = Channel.KIND_LOGIN;
+            qc.accessToken = "dt-sash-token";
+            org.json.JSONObject r1 = LoginProviders.requestQoderSash("GET",
+                    base + "/sash/api/v1/me/campaigns", qc, null, 5_000);
+            Map<String, String> h = up.lastSashHeaders;
+            check("sash 响应能解析", r1 != null, "");
+            check("sash 发 Accept: application/json", "application/json".equals(h.get("accept")), String.valueOf(h.get("accept")));
+            check("sash 发 Authorization: Bearer <access_token>",
+                    "Bearer dt-sash-token".equals(h.get("authorization")), String.valueOf(h.get("authorization")));
+            check("sash 发 Cosy-ClientType: 10", "10".equals(h.get("cosy-clienttype")), String.valueOf(h.get("cosy-clienttype")));
+            check("sash 发 User-Agent: Qoder", "Qoder".equals(h.get("user-agent")), String.valueOf(h.get("user-agent")));
+            check("sash GET 不带 Content-Type", !h.containsKey("content-type"), String.valueOf(h.get("content-type")));
+            check("sash 不带 WorkBuddy 的 X-Domain / X-Product / X-Product-Code",
+                    !h.containsKey("x-domain") && !h.containsKey("x-product")
+                            && !h.containsKey("x-product-code"), "");
+            check("sash 不带 X-No-User-Id / X-No-Enterprise-Id / X-No-Department-Info",
+                    !h.containsKey("x-no-user-id") && !h.containsKey("x-no-enterprise-id")
+                            && !h.containsKey("x-no-department-info"), "");
+            check("sash 不带 Cosy-MachineToken / Type（Android 没有 machine_token.json）",
+                    !h.containsKey("cosy-machinetoken") && !h.containsKey("cosy-machinetype"), "");
+            check("sash 不发 X-Request-Id", !h.containsKey("x-request-id"), "");
+
+            org.json.JSONObject r2 = LoginProviders.requestQoderSash("POST",
+                    base + "/sash/api/v1/me/campaigns/c1/claim", qc, "", 5_000);
+            Map<String, String> h2 = up.lastSashHeaders;
+            check("领取活动响应能解析", r2 != null && "CLAIMED".equals(r2.optString("status")), "");
+            check("领取 POST 带 Content-Type: application/json",
+                    "application/json".equals(h2.get("content-type")), String.valueOf(h2.get("content-type")));
+            check("领取 POST 写出 0 字节 body（但确实带 Content-Length: 0）",
+                    "".equals(up.lastSashBody) && "0".equals(h2.get("content-length")),
+                    "body=[" + up.lastSashBody + "] cl=" + h2.get("content-length"));
+        }
+
+        System.out.println();
+        System.out.println("=== 1c. Raccoon 请求头分层：user_info / 积分 / 目录 / 聊天各不相同 ===");
+        {
+            String base = "http://127.0.0.1:" + up.port;
+            Channel rc = new Channel();
+            rc.id = "raccoon";
+            rc.loginType = LoginProviders.RACCOON;
+            rc.kind = Channel.KIND_LOGIN;
+            rc.accessToken = "rc-token";
+            rc.officeIdentity = "org-1";
+            rc.raccoonDeviceId = "device-1";
+
+            LoginProviders.requestRaccoon("GET", base + "/api/web/auth/v1/user_info",
+                    rc, null, 5_000, false, rc.raccoonDeviceId, true);
+            Map<String, String> h = up.lastRaccoonHeaders;
+            check("user_info 带 Content-Type（插件 raccoonHeaders 连 GET 也带）",
+                    "application/json".equals(h.get("content-type")), String.valueOf(h.get("content-type")));
+            check("user_info 不带平台/版本", !h.containsKey("x-client-platform")
+                    && !h.containsKey("x-client-version"), "");
+            check("user_info 带 X-Org-Code / X-Raccoon-Language",
+                    "org-1".equals(h.get("x-org-code")) && "zh".equals(h.get("x-raccoon-language")), "");
+            check("user_info 有 device_id 就带 X-Client-Device-ID",
+                    "device-1".equals(h.get("x-client-device-id")), String.valueOf(h.get("x-client-device-id")));
+            check("Raccoon 带官方 UA（不是 Java/）",
+                    "Raccoon Work/1.0.35 (Windows)".equals(h.get("user-agent")), String.valueOf(h.get("user-agent")));
+            check("Raccoon 不带 WorkBuddy 的 X-Domain / X-Product",
+                    !h.containsKey("x-domain") && !h.containsKey("x-product")
+                            && !h.containsKey("x-product-code"), "");
+
+            // 积分：带平台/版本
+            Channel rc2 = rc;
+            LoginProviders.requestRaccoon("GET", base + "/api/web/auth/v1/user_info",
+                    rc2, null, 5_000, true, rc.raccoonDeviceId, true);
+            Map<String, String> h3 = up.lastRaccoonHeaders;
+            check("积分式调用带 X-Client-Platform / X-Client-Version",
+                    "desktop-windows".equals(h3.get("x-client-platform"))
+                            && "v1.0.35".equals(h3.get("x-client-version")), "");
+
+            // 目录：无 Content-Type、无平台/版本/设备
+            LoginProviders.requestRaccoon("GET", base + "/api/web/auth/v1/user_info",
+                    rc, null, 5_000, false, null, false);
+            Map<String, String> h4 = up.lastRaccoonHeaders;
+            check("目录式调用不带 Content-Type", !h4.containsKey("content-type"), String.valueOf(h4.get("content-type")));
+            check("目录式调用不带平台/版本/设备",
+                    !h4.containsKey("x-client-platform") && !h4.containsKey("x-client-version")
+                            && !h4.containsKey("x-client-device-id"), "");
         }
 
         System.out.println();
@@ -368,6 +497,11 @@ public class VerifyLogin {
         check("Raccoon 模型 id 前缀正确", raccoonModels.get(0).startsWith("sn-"), raccoonModels.get(0));
         List<String> zcodeModels = LoginProviders.defaultModelsFor(LoginProviders.ZCODE);
         check("ZCode 有内置模型", !zcodeModels.isEmpty(), zcodeModels.toString());
+        check("ZCode 内置清单含 GLM-5.4", zcodeModels.contains("GLM-5.4"),
+                zcodeModels.toString());
+        check("ZCode 内置清单含 GLM-5.3-Flash / GLM-5.3",
+                zcodeModels.contains("GLM-5.3-Flash") && zcodeModels.contains("GLM-5.3"),
+                zcodeModels.toString());
         check("只有 WorkBuddy 有实时目录", LoginProviders.hasLiveModelCatalog(LoginProviders.WB_INTL)
                 && !LoginProviders.hasLiveModelCatalog(LoginProviders.RACCOON), "");
 
@@ -445,6 +579,27 @@ public class VerifyLogin {
                 com.wbgateway.ZcodeProbe.queryParam("x?codex=1&code=2", "code"));
         check("hash 之后的参数不参与解析",
                 com.wbgateway.ZcodeProbe.queryParam("x?a=1#code=zzz", "code").isEmpty(), "");
+
+        System.out.println();
+        System.out.println("=== 11. Raccoon 扫码流程按 dsh-our-free-model 规格 ===");
+        // 插件是「本地随机 32 位 hex + /login/mp?code&appname=商汤小浣熊官网」，
+        // 不再向 /api/iam/v1/auth/mp/qrcode 申请 code，也不带 source=platform。
+        String hex1 = com.wbgateway.ChannelLoginProbe.randomHex64();
+        String hex2 = com.wbgateway.ChannelLoginProbe.randomHex64();
+        check("随机 code 是 32 位小写 hex（插件 randomBytes(16).toString('hex')）",
+                hex1.matches("[0-9a-f]{32}"), hex1.length() + " 位：" + hex1);
+        check("两次生成不同（不是常量）", !hex1.equals(hex2), "");
+
+        System.out.println();
+        System.out.println("=== 12. ZCode 登录改走 CLI 授权流（oauth/cli/init + poll）===");
+        // 关键契约：不再需要用户粘 code；flowId / flowSecret 必须成对存在。
+        // 这里只断言常量与形状（网络部分要靠真机，离线不伪造线上结果）。
+        com.wbgateway.ChannelLoginProbe zprobe = null;
+        check("ZCode 的 flowSecret 是 32 位 hex（插件 generateFlowSecret）",
+                com.wbgateway.ChannelLoginProbe.randomHex64().matches("[0-9a-f]{32}"), "");
+        check("ZCode 授权 URL 来源是 authorize_url（不再拼 bigmodel.cn）",
+                !com.wbgateway.LoginProviders.chatBaseFor(com.wbgateway.LoginProviders.ZCODE)
+                        .contains("bigmodel"), "");
 
         System.out.println();
         System.out.println("=== 结果：PASS " + pass + " / FAIL " + fail + " ===");

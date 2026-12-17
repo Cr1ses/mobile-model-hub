@@ -174,7 +174,9 @@ public final class Checkin {
                 // CodeArts 的「每日登录奖励」是一个 campaign（`USER_LOGIN`），
                 // 走 /v1/ops/delivery → /v1/ops/claim → /v1/ops/confirm。
                 // 之前以为它没有签到，是漏看了这条链路（见类注释里的协议）。
-                || LoginProviders.CODEARTS.equals(loginType);
+                || LoginProviders.CODEARTS.equals(loginType)
+                // MiniMax 有 7 天签到面板（`/minimax-cloud/api/v1/signin/status`）。
+                || LoginProviders.MINIMAX.equals(loginType);
     }
 
     /** 不支持时的原因（如实说明，不用「暂不支持」敷衍）。 */
@@ -202,21 +204,39 @@ public final class Checkin {
         if (!channel.hasCredential()) {
             return Status.fail("尚未登录");
         }
+        // 反封号：查签到状态同样打上游，也必须过风控闸门（旧实现只有 run()
+        // 有闸门，界面反复刷新状态可以绕过节奏与冷却）。
+        RiskGuard guard = RiskGuard.sharedOrNull();
+        if (guard != null) {
+            RiskGuard.Decision d = guard.background(channel);
+            if (!d.allowed) return Status.fail(d.message);
+        }
+        Status result;
         try {
             if (LoginProviders.WB_INTL.equals(channel.loginType)
                     || LoginProviders.WB_CN.equals(channel.loginType)) {
-                return statusWorkbuddy(channel);
+                result = statusWorkbuddy(channel);
+            } else if (LoginProviders.ZCODE.equals(channel.loginType)) {
+                result = statusZcode(channel);
+            } else if (LoginProviders.CODEARTS.equals(channel.loginType)) {
+                result = statusCodeArts(channel);
+            } else if (LoginProviders.MINIMAX.equals(channel.loginType)) {
+                result = statusMinimax(channel);
+            } else {
+                result = statusQoder(channel);
             }
-            if (LoginProviders.ZCODE.equals(channel.loginType)) {
-                return statusZcode(channel);
-            }
-            if (LoginProviders.CODEARTS.equals(channel.loginType)) {
-                return statusCodeArts(channel);
-            }
-            return statusQoder(channel);
         } catch (Exception e) {
-            return Status.fail("查询失败：" + String.valueOf(e.getMessage()));
+            result = Status.fail("查询失败：" + String.valueOf(e.getMessage()));
         }
+        // 状态查询撞到风控/限流也要让引擎知道（错误文案里带 HTTP 状态）
+        if (guard != null) {
+            if (result.ok) {
+                guard.onSuccess(channel);
+            } else {
+                guard.markFailure(channel, result.message);
+            }
+        }
+        return result;
     }
 
     /**
@@ -251,6 +271,8 @@ public final class Checkin {
                 result = claimZcode(channel);
             } else if (LoginProviders.CODEARTS.equals(channel.loginType)) {
                 result = claimCodeArts(channel);
+            } else if (LoginProviders.MINIMAX.equals(channel.loginType)) {
+                result = claimMinimax(channel);
             } else {
                 result = claimQoder(channel);
             }
@@ -431,17 +453,13 @@ public final class Checkin {
         return LoginProviders.qoderOpenApiBase(channel.loginType);
     }
 
-    /** Qoder 活动接口要桌面端身份头，否则活动不下发。 */
-    private static final String[][] QODER_HEADERS = {{"Cosy-ClientType", "10"}};
-
     private static Status statusQoder(Channel channel) throws java.io.IOException {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        if (spec == null) return Status.fail("未知登录类型");
-
         String url = qoderOpenApi(channel) + "/sash/api/v1/me/campaigns";
         JSONObject resp;
         try {
-            resp = LoginProviders.requestJsonWithHeaders("GET", url, spec, channel, null, TIMEOUT_MS, QODER_HEADERS);
+            // 专用请求：只发 sash 那组头（Accept / Bearer / Cosy-ClientType:10 /
+            // UA Qoder），不带 WorkBuddy 的 X-Domain / X-Product 等头。
+            resp = LoginProviders.requestQoderSash("GET", url, channel, null, TIMEOUT_MS);
         } catch (java.io.IOException e) {
             return Status.fail("活动查询失败：" + e.getMessage());
         }
@@ -475,12 +493,9 @@ public final class Checkin {
     }
 
     private static Claim claimQoder(Channel channel) throws java.io.IOException {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        if (spec == null) return Claim.of("failed", "未知登录类型");
-
         String listUrl = qoderOpenApi(channel) + "/sash/api/v1/me/campaigns";
-        JSONObject resp = LoginProviders.requestJsonWithHeaders("GET", listUrl, spec, channel,
-                null, TIMEOUT_MS, QODER_HEADERS);
+        JSONObject resp = LoginProviders.requestQoderSash("GET", listUrl, channel,
+                null, TIMEOUT_MS);
 
         JSONArray campaigns = resp.optJSONArray("campaigns");
         if (campaigns == null) return Claim.of("failed", "活动列表响应缺少 campaigns");
@@ -510,16 +525,31 @@ public final class Checkin {
         int claimedNow = 0;
         boolean anyReplayed = false;
         String lastFail = "";
+        RiskGuard guard = RiskGuard.sharedOrNull();
         for (int i = 0; i < claimableIds.size(); i += 1) {
+            // 每个活动领取前都过一次闸门：多个活动就是多个 POST，不能一口气全打
+            if (guard != null) {
+                RiskGuard.Decision d = guard.background(channel);
+                if (!d.allowed) {
+                    lastFail = d.message;
+                    break;
+                }
+            }
             String id = claimableIds.get(i);
             String url = qoderOpenApi(channel) + "/sash/api/v1/me/campaigns/"
                     + urlEncodePath(id) + "/claim";
             JSONObject body;
             try {
-                body = LoginProviders.requestJsonWithHeaders("POST", url, spec, channel,
-                        "", TIMEOUT_MS, new String[][]{{"Cosy-ClientType", "10"}, {"Content-Type", "application/json"}});
+                // 领取活动 body 为空串（仍要带 Content-Type 并写出 0 字节）
+                body = LoginProviders.requestQoderSash("POST", url, channel,
+                        "", TIMEOUT_MS);
             } catch (java.io.IOException e) {
                 lastFail = e.getMessage();
+                if (guard != null) {
+                    RiskGuard.Event ev = guard.markFailure(channel, lastFail);
+                    if (ev != null && (ev.kind == RiskGuard.KIND_RISK
+                            || ev.kind == RiskGuard.KIND_RATE_LIMIT)) break;
+                }
                 continue;
             }
             if (body.optBoolean("replayed", false)) {
@@ -529,6 +559,11 @@ public final class Checkin {
             String status = body.optString("status", "");
             if (!status.isEmpty() && !"CLAIMED".equals(status)) {
                 lastFail = "领取未成功（status=" + status + "）";
+                if (guard != null) {
+                    RiskGuard.Event ev = guard.markFailure(channel, lastFail);
+                    if (ev != null && (ev.kind == RiskGuard.KIND_RISK
+                            || ev.kind == RiskGuard.KIND_RATE_LIMIT)) break;
+                }
                 continue;
             }
             double got = benefitAmount(body);
@@ -569,8 +604,9 @@ public final class Checkin {
      * 「preview 里有 plan 就视为可领」，领完再 preview 会自然变空 ——
      * 这样自动流程天然幂等，不会重复领。
      *
-     * <p>`platform` 用 `android-arm64`：客户端原值是
-     * `${process.platform}-${process.arch}`，手机上报成 android 才符合事实。
+     * <p>⚠ 2026-12-14 按 dsh-our-free-model 改为桌面身份：`platform` 用
+     * `win32-x64`（插件 {@code zcodePlatformKey()} 的桌面值），与
+     * {@link ZcodeIdentity#PLATFORM} 同源，不再上报 android。
      */
 
     /**
@@ -647,6 +683,190 @@ public final class Checkin {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // MiniMax Code
+    // -----------------------------------------------------------------------
+
+    /** 签到状态码：1=Upcoming 2=Claimable 3=Claimed 4=Disabled。 */
+    private static final int MINIMAX_STATUS_CLAIMABLE = 2;
+    private static final int MINIMAX_STATUS_CLAIMED = 3;
+    /** 领取结果：1=Claimed 2=AlreadyClaimed。 */
+    private static final int MINIMAX_CLAIM_CLAIMED = 1;
+    private static final int MINIMAX_CLAIM_ALREADY = 2;
+
+    /**
+     * MiniMax 的签到面板状态。
+     *
+     * <h3>协议（与参考实现逐字段对齐）</h3>
+     *
+     * <pre>
+     * GET {agent.minimax.cn}/minimax-cloud/api/v1/signin/status?timezone_id=Asia/Shanghai
+     *   Authorization: Bearer &lt;OAuth access_token&gt;
+     * → {"data":{"scene":2,"days":[
+     *      {"day_no":1,"points":100,"bonus_points":0,"status":3,"is_today":false},
+     *      …共 7 条…
+     *    ]}}
+     *
+     * status: 1=Upcoming  2=Claimable  3=Claimed  4=Disabled
+     * scene : 1=First     2=Active     3=Completed
+     * </pre>
+     *
+     * <p>⚠ **如实说明验证程度**：端点存在性已实测（不带令牌 400 / 带假令牌 401），
+     * 但字段结构取自参考实现，**本机没有真实 MiniMax 账号，未做 200 响应的实测**。
+     * 所以解析写得宽容：字段缺失时既不抛异常也不编造，把「未知」如实反映到文案上。
+     */
+    private static Status statusMinimax(Channel channel) throws java.io.IOException {
+        JSONObject data = minimaxSigninPanel(channel, "GET");
+        if (data == null) {
+            return Status.fail("拿不到 MiniMax 签到面板（令牌可能已过期）");
+        }
+        int scene = data.optInt("scene", 0);
+        JSONArray days = data.optJSONArray("days");
+        if (days == null) {
+            return Status.fail("MiniMax 签到响应里没有 days 数组");
+        }
+        int claimable = 0;
+        int claimed = 0;
+        int today = 0;
+        double todayPoints = 0;
+        double claimablePoints = 0;
+        for (int i = 0; i < days.length(); i++) {
+            JSONObject d = days.optJSONObject(i);
+            if (d == null) continue;
+            int st = d.optInt("status", 0);
+            boolean isToday = d.optBoolean("is_today", false);
+            double pts = d.optDouble("points", 0);
+            if (st == MINIMAX_STATUS_CLAIMABLE) {
+                claimable += 1;
+                claimablePoints += pts;
+            }
+            if (st == MINIMAX_STATUS_CLAIMED) claimed += 1;
+            if (isToday) {
+                today += 1;
+                if (st == MINIMAX_STATUS_CLAIMED) todayPoints = pts;
+            }
+        }
+        Status s = new Status();
+        s.ok = true;
+        s.active = scene == 2 || claimable > 0;
+        s.todayCheckedIn = today > 0 && claimable == 0;
+        s.todayCredit = todayPoints;
+        s.dailyCredit = claimablePoints;
+        // 连续天数按「已领的天数」算 —— 上游没有直接给 streak，不编造
+        s.streakDays = claimed;
+        if (!s.active) {
+            s.message = "当前没有进行中的签到活动";
+        } else if (s.todayCheckedIn) {
+            s.message = "今日已签到" + (claimed > 0 ? " · 已领 " + claimed + " 天" : "");
+        } else if (claimable > 0) {
+            s.message = "有 " + claimable + " 天可领"
+                    + (claimablePoints > 0 ? " · 共 " + Credits.formatNumber(claimablePoints) : "");
+        } else {
+            s.message = "今日暂无可领奖励";
+        }
+        return s;
+    }
+
+    /** MiniMax 的每日签到（POST 一次领今天那份）。 */
+    private static Claim claimMinimax(Channel channel) throws java.io.IOException {
+        JSONObject data = minimaxSigninPanel(channel, "POST");
+        if (data == null) return Claim.of("failed", "MiniMax 签到请求失败（令牌可能已过期）");
+        int claimResult = data.optInt("claim_result", 0);
+        if (claimResult == MINIMAX_CLAIM_ALREADY) {
+            return Claim.of("already-claimed", "今日已签到");
+        }
+        if (claimResult != MINIMAX_CLAIM_CLAIMED) {
+            // 不猜：把上游给的 claim_result 如实带出来，便于排查协议漂移
+            return Claim.of("failed", "签到响应缺少有效的 claim_result（收到 "
+                    + claimResult + "）");
+        }
+        double points = data.optDouble("points", 0);
+        return Claim.of("claimed", points > 0
+                ? "签到成功 · +" + Credits.formatNumber(points)
+                : "签到成功");
+    }
+
+    /**
+     * 打一次 MiniMax 签到端点，返回 `data` 对象。
+     *
+     * <p>两个必须做对的地方：
+     * <ol>
+     *   <li>`timezone_id` 必带 —— 签到按**用户当地日期**判定「今天」，
+     *       不带时上游按 UTC 算，东八区用户在 00:00–08:00 之间会被判成「还没到」；</li>
+     *   <li>响应外面有一层信封（`{code, data, message}`），
+     *       直接把整个 body 当 data 会读不到任何字段。</li>
+     * </ol>
+     */
+    private static JSONObject minimaxSigninPanel(Channel channel, String method)
+            throws java.io.IOException {
+        String path = "POST".equals(method)
+                ? MinimaxBridge.SIGNIN_CLAIM_PATH : MinimaxBridge.SIGNIN_STATUS_PATH;
+        String url = MinimaxBridge.CHAT_BASE + path + "?timezone_id="
+                + java.net.URLEncoder.encode(minimaxTimezone(), "UTF-8");
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(TIMEOUT_MS);
+            conn.setReadTimeout(TIMEOUT_MS);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + channel.accessToken);
+            conn.setRequestProperty("User-Agent", MinimaxBridge.USER_AGENT);
+            // 指纹伪装：签到与聊天必须是**同一个客户端**。
+            // 分开设的话会出现「聊天像官方客户端、签到不像」，而签到本来
+            // 就是最容易被单独拿去算账的一条路径（见 RiskGuard 注释里
+            // 「打同一个账号的每条路径都要汇报」）。
+            Fingerprint.apply(conn, channel);
+            if ("POST".equals(method)) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] b = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(b.length);
+                java.io.OutputStream os = conn.getOutputStream();
+                os.write(b);
+                os.flush();
+                os.close();
+            }
+            int status = conn.getResponseCode();
+            java.io.InputStream in = status >= 200 && status < 300
+                    ? conn.getInputStream() : conn.getErrorStream();
+            String text = "";
+            if (in != null) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                text = new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            }
+            if (status < 200 || status >= 300) {
+                throw new java.io.IOException("HTTP " + status + "："
+                        + MinimaxBridge.describeError(status, text));
+            }
+            JSONObject root = new JSONObject(text);
+            JSONObject data = root.optJSONObject("data");
+            // 有的响应不带信封，直接就是面板本身
+            return data != null ? data : root;
+        } catch (java.io.IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new java.io.IOException("MiniMax 签到响应无法解析：" + e.getMessage());
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignore) {}
+            }
+        }
+    }
+
+    /** 本机时区 id（签到按当地日期算「今天」）。 */
+    private static String minimaxTimezone() {
+        try {
+            String tz = java.util.TimeZone.getDefault().getID();
+            if (tz != null && !tz.isEmpty()) return tz;
+        } catch (Exception ignore) {
+        }
+        return "Asia/Shanghai";
+    }
+
     private static Status statusZcode(Channel channel) throws java.io.IOException {
         java.util.List<String> ids;
         try {
@@ -681,12 +901,25 @@ public final class Checkin {
         int claimedNow = 0;
         int alreadyCount = 0;
         String lastFail = "";
+        RiskGuard guard = RiskGuard.sharedOrNull();
         for (String planId : ids) {
+            if (guard != null) {
+                RiskGuard.Decision d = guard.background(channel);
+                if (!d.allowed) {
+                    lastFail = d.message;
+                    break;
+                }
+            }
             ZcodePlan.ClaimResult r;
             try {
                 r = ZcodePlan.claim(channel, planId);
             } catch (java.io.IOException e) {
                 lastFail = e.getMessage();
+                if (guard != null) {
+                    RiskGuard.Event ev = guard.markFailure(channel, lastFail);
+                    if (ev != null && (ev.kind == RiskGuard.KIND_RISK
+                            || ev.kind == RiskGuard.KIND_RATE_LIMIT)) break;
+                }
                 continue;
             }
             if (r.claimed()) {
@@ -696,6 +929,11 @@ public final class Checkin {
                 alreadyCount += 1;
             } else {
                 lastFail = r.message;
+                if (guard != null) {
+                    RiskGuard.Event ev = guard.markFailure(channel, lastFail);
+                    if (ev != null && (ev.kind == RiskGuard.KIND_RISK
+                            || ev.kind == RiskGuard.KIND_RATE_LIMIT)) break;
+                }
             }
         }
 

@@ -29,25 +29,27 @@ import java.util.UUID;
  * </pre>
  * 这条链路**不需要 WASM 签名器** —— 签名器只在「聊天」那一跳用，登录不需要。
  *
- * <h3>ZCode —— 浏览器 OAuth + 自定义 scheme 回调</h3>
+ * <h3>ZCode —— CLI 授权流（2026-12-14 按 dsh-our-free-model 重写）</h3>
  * <pre>
- * 1. 生成 state
- * 2. 打开 https://bigmodel.cn/login?redirect=&lt;回跳地址&gt;&amp;appId=zcode&amp;state=…
- *    回跳地址 = https://zcode.z.ai/app/oauth/login?redirect=zcode://oauth/callback&amp;app_version=…
- * 3. 用户在浏览器登录后，ZCode 门户把 code 带回自定义 scheme；
- *    本机拿不到那个 scheme，所以改成**解析回跳 URL 上的 code**
- * 4. POST https://zcode.z.ai/api/v1/oauth/token
- *    {provider:"bigmodel", code, redirect_uri, state} → {data:{token, bigmodel:{access_token,…}}}
+ * 1. 本地生成 flowSecret = 32 字节 hex（只作会话密钥，不是用户凭据）
+ * 2. POST https://zcode.z.ai/api/v1/oauth/cli/init
+ *    Authorization: Bearer &lt;flowSecret&gt;，body {"provider":"bigmodel"}
+ *    → {data:{flow_id, authorize_url, expires_at, poll_interval_sec}}
+ * 3. 打开 authorize_url 让用户登录（不需要复制 code）
+ * 4. GET https://zcode.z.ai/api/v1/oauth/cli/poll/&lt;flowId&gt;
+ *    → status: pending / failed / ready（ready 时带 token / bigmodel / zai / user）
  * </pre>
+ * 旧的「bigmodel.cn/login + zcode:// 回调 + /oauth/token」链路已不再使用。
  *
- * <h3>Raccoon —— 真二维码扫码</h3>
+ * <h3>Raccoon —— 本地生成 code 的扫码登录（2026-12-14 按插件重写）</h3>
  * <pre>
- * 1. POST {base}/api/iam/v1/auth/mp/qrcode  {} → {qrcode_code, scan_path, expires_in, poll_interval}
- * 2. 把「scan_path?code=…&amp;appname=…&amp;source=platform」画成二维码给手机扫
- * 3. 轮询 POST {base}/api/iam/v1/auth/mp/qrcode/login {qrcode_code}
+ * 1. 本地生成 code = randomBytes(16).toString("hex")（32 位小写 hex）
+ * 2. 把「{base}/login/mp?code=…&amp;appname=商汤小浣熊官网」画成二维码
+ * 3. 轮询 POST {base}/api/web/auth/v1/login_with_qrcode_code {qrcode_code}
  *    → status: pending / logging / canceled / success（success 时带 access_token）
  * </pre>
  * 二维码由本机用 {@link QrCode} 编码并绘制，不依赖服务端出图。
+ * 旧的 `/api/iam/v1/auth/mp/qrcode` 建码接口已不再使用。
  *
  * <p>⚠ 所有上游响应里可能出现 token，本类**不打印**任何凭据，错误消息只保留
  * 状态码与业务提示。
@@ -82,12 +84,35 @@ public final class ChannelLogin {
         public String redirectUri = "";
         /** ZCode 用：provider（bigmodel / zai）。 */
         public String provider = "bigmodel";
+        /**
+         * ZCode 用：CLI 授权流 ID（插件的 `flow_id`）。
+         *
+         * <p>2026-12-14 按 dsh-our-free-model 的 `zcode-login.ts` 改为
+         * `POST /api/v1/oauth/cli/init` + `GET /api/v1/oauth/cli/poll/{flowId}`，
+         * 旧的「门户登录 + code 换 token」那条路已不再使用。
+         */
+        public String flowId = "";
+        /**
+         * ZCode 用：这轮授权流的**会话密钥**（32 字节 hex）。
+         *
+         * <p>⚠ 它只是拿来做 `Authorization: Bearer` 的会话标识，**不是用户凭据** ——
+         * 官方的 CLI 流就是这么设计的（插件注释：`UH(32).toString("hex")`）。
+         * 轮询必须用同一把，否则上游认为「不是同一个授权会话」。
+         */
+        public String flowSecret = "";
         /** Raccoon 用：二维码 code。 */
         public String qrCode = "";
         /** Raccoon 用：轮询间隔（毫秒）。 */
         public long pollIntervalMs = 2000L;
         /** 会话过期时间（毫秒时间戳；0 表示未知）。 */
         public long expiresAt = 0L;
+        /**
+         * Qoder 轮询的连续**连接失败**计数（插件 `failures`）。
+         *
+         * <p>404（用户还没授权）保持/清零；HTTP 非 2xx 插件直接失败；
+         * 连续 5 次网络异常则停止轮询，避免对登录端点反复重试。
+         */
+        public int pollFailures = 0;
     }
 
     /** 轮询结果：`channel` 非 null 表示登录成功。 */
@@ -125,17 +150,20 @@ public final class ChannelLogin {
     public static boolean supportsDirectLogin(String loginType) {
         return LoginProviders.QODER.equals(loginType)
                 || LoginProviders.QODER_CN.equals(loginType)
-                || LoginProviders.ZCODE.equals(loginType);
+                || LoginProviders.ZCODE.equals(loginType)
+                || LoginProviders.MINIMAX.equals(loginType);
     }
 
     /**
      * 该渠道的登录形态。
      *
-     * @return `browser`（浏览器完成后回 App）/ 空串（不走这里）
+     * @return `browser`（浏览器完成后回 App）/ `device`（设备码：显示码，等用户去授权页输入）/ 空串
      */
     public static String loginMode(String loginType) {
         if (LoginProviders.QODER.equals(loginType) || LoginProviders.QODER_CN.equals(loginType)) return "browser";
         if (LoginProviders.ZCODE.equals(loginType)) return "browser";
+        // MiniMax 是**设备码**：不需要回环回调，用户去 verification_uri 输入 user_code
+        if (LoginProviders.MINIMAX.equals(loginType)) return "device";
         return "";
     }
 
@@ -148,7 +176,79 @@ public final class ChannelLogin {
         if (LoginProviders.QODER.equals(loginType)) return beginQoder(loginType);
         if (LoginProviders.QODER_CN.equals(loginType)) return beginQoder(loginType);
         if (LoginProviders.ZCODE.equals(loginType)) return beginZcode();
+        if (LoginProviders.MINIMAX.equals(loginType)) return beginMinimax();
         throw new IOException("该渠道不走这条登录链路：" + loginType);
+    }
+
+    // ---- MiniMax Code ----
+
+    /**
+     * MiniMax 设备码授权（RFC 8628 的 device_code 流）。
+     *
+     * <h3>为什么这个流程特别适合手机</h3>
+     *
+     * 它**没有回调**：申请一次设备码 → 得到 `user_code` + `verification_uri` →
+     * 用户去那个页面输码 → 我们轮询换令牌。全程不需要回环端口、不需要
+     * 自定义 scheme、不需要把 code 粘回来。这比 Qoder 的 PKCE 回环和 ZCode 的
+     * 「复制地址栏 code」都更适合「只有一台手机」的场景。
+     *
+     * <h3>两个必须照抄的细节</h3>
+     * <ul>
+     *   <li>请求体是 **form-urlencoded**（不是 JSON）；</li>
+     *   <li>`scope` 与 `audience` 必须带 —— 少了换到的令牌 scope 不含
+     *       `agent.default`，聊天会被拒（参考实现在换令牌时还会再校验一次）。</li>
+     * </ul>
+     */
+    private static LoginSession beginMinimax() throws IOException {
+        LoginProviders.Spec spec = LoginProviders.specOf(LoginProviders.MINIMAX);
+        if (spec == null) throw new IOException("未知登录类型");
+
+        LoginSession s = new LoginSession();
+        s.loginType = LoginProviders.MINIMAX;
+        // PKCE：verifier 由调用方保存，换令牌时原样带回
+        s.verifier = randomPkceVerifier();
+        String challenge = sha256Base64Url(s.verifier);
+
+        String body = "client_id=" + urlEncode(MinimaxBridge.CLIENT_ID)
+                + "&scope=" + urlEncode(MinimaxBridge.SCOPE)
+                + "&audience=" + urlEncode(MinimaxBridge.AUDIENCE)
+                + "&code_challenge=" + urlEncode(challenge)
+                + "&code_challenge_method=S256";
+
+        String url = MinimaxBridge.ACCOUNT_BASE + MinimaxBridge.DEVICE_CODE_PATH;
+        HttpResult r = requestForm(url, spec, body);
+        if (r.status < 200 || r.status >= 300) {
+            throw new IOException("申请 MiniMax 设备码失败（HTTP " + r.status + "）："
+                    + truncateText(r.body, 200));
+        }
+        JSONObject o;
+        try {
+            o = new JSONObject(r.body);
+        } catch (Exception e) {
+            throw new IOException("MiniMax 设备码响应不是 JSON：" + truncateText(r.body, 200));
+        }
+        String deviceCode = o.optString("device_code", "");
+        String userCode = o.optString("user_code", "");
+        String verifyUri = o.optString("verification_uri",
+                o.optString("verification_url", ""));
+        if (deviceCode.isEmpty() || userCode.isEmpty()) {
+            throw new IOException("MiniMax 设备码响应缺少 device_code / user_code");
+        }
+        long expiresIn = o.optLong("expires_in", 900L);
+        long interval = o.optLong("interval", 5L);
+
+        // 复用既有字段承载设备码流的三个值（避免给 LoginSession 加一堆只用一次的字段）：
+        //   nonce    = device_code
+        //   qrCode   = user_code（界面上要显示给用户看）
+        //   state    = verification_uri
+        s.nonce = deviceCode;
+        s.qrCode = userCode;
+        s.state = o.optString("verification_uri_complete", verifyUri);
+        if (s.state.isEmpty()) s.state = verifyUri;
+        s.loginUrl = s.state;
+        s.pollIntervalMs = Math.max(1000L, Math.min(60_000L, interval * 1000L));
+        s.expiresAt = System.currentTimeMillis() + Math.max(60L, expiresIn) * 1000L;
+        return s;
     }
 
     // ---- Qoder / Qoder 中国版 ----
@@ -180,51 +280,138 @@ public final class ChannelLogin {
 
     // ---- ZCode ----
 
+    /**
+     * 发起 ZCode 登录 —— 插件的 **CLI 授权流**（`oauth/cli/init`）。
+     *
+     * <p>2026-12-14 按 dsh-our-free-model 的 `zcode-login.ts` 重写。旧实现是
+     * 「打开 bigmodel.cn/login，等回调带 code 回来，再 POST /api/v1/oauth/token」；
+     * 插件走的是官方 CLI 那一套：
+     *
+     * <pre>
+     * POST https://zcode.z.ai/api/v1/oauth/cli/init
+     *   Authorization: Bearer &lt;flowSecret&gt;      ← 自己生成的 32 字节 hex，不是用户凭据
+     *   User-Agent: ZCode/&lt;ver&gt;，HTTP-Referer: https://zcode.z.ai
+     *   X-ZCode-App-Version: &lt;ver&gt;，X-Platform: win32
+     *   body: {"provider":"bigmodel"}
+     * → {code:0, data:{flow_id, authorize_url, expires_at, poll_interval_sec, poll_token?}}
+     * </pre>
+     *
+     * <p>拿到 `authorize_url` 后让用户在浏览器/WebView 里登录，App 侧同时按
+     * `poll_interval_sec` 轮询 `GET /api/v1/oauth/cli/poll/{flowId}`。
+     * **不需要用户复制 code** —— 这是这条流程相对旧流程最大的体验差别。
+     */
     private static LoginSession beginZcode() throws IOException {
         LoginSession s = new LoginSession();
         s.loginType = LoginProviders.ZCODE;
-        s.state = UUID.randomUUID().toString().replace("-", "");
-        // 门户侧要求的回跳地址：先落到 zcode 的 oauth 页面，再由它转自定义 scheme。
-        // 回调在 App 内置 WebView 里被截获（见 ZcodeLoginActivity），
-        // 外部浏览器那条路才需要用户把 code 粘回来。
-        // 版本号取线上值（ZcodeIdentity 从免鉴权的 client/configs 拉取并缓存）。
-        s.redirectUri = "https://zcode.z.ai/app/oauth/login?redirect="
-                + urlEncode("zcode://oauth/callback")
-                + "&app_version=" + urlEncode(ZcodeIdentity.appVersion());
-        s.loginUrl = "https://bigmodel.cn/login?redirect=" + urlEncode(s.redirectUri)
-                + "&appId=zcode&state=" + urlEncode(s.state);
+        s.provider = "bigmodel";
+        s.flowSecret = randomHex64();
+        String ver = ZcodeIdentity.appVersion();
+
+        String url = "https://zcode.z.ai/api/v1/oauth/cli/init";
+        JSONObject req = new JSONObject();
+        try {
+            req.put("provider", s.provider);
+        } catch (Exception ignored) {
+        }
+
+        HttpResult r = requestRawWithHeaders("POST", url, req.toString(),
+                new String[][]{
+                        {"Authorization", "Bearer " + s.flowSecret},
+                        {"Content-Type", "application/json"},
+                        {"User-Agent", "ZCode/" + ver},
+                        {"HTTP-Referer", "https://zcode.z.ai"},
+                        {"X-ZCode-App-Version", ver},
+                        {"X-Platform", "win32"},
+                }, TIMEOUT_MS);
+
+        if (r.status < 200 || r.status >= 300) {
+            throw new IOException("授权初始化失败（HTTP " + r.status + "）："
+                    + truncateText(r.body, 200));
+        }
+        JSONObject body;
+        try {
+            body = new JSONObject(r.body);
+        } catch (Exception e) {
+            throw new IOException("授权初始化响应不是 JSON：" + truncateText(r.body, 200));
+        }
+        JSONObject data = body.optJSONObject("data");
+        if (data == null) throw new IOException("授权初始化响应缺少 data");
+
+        String flowId = data.optString("flow_id", "");
+        if (flowId.isEmpty()) {
+            throw new IOException("授权初始化响应缺 flow_id："
+                    + truncateText(body.optString("msg", r.body), 160));
+        }
+        String authorizeUrl = data.optString("authorize_url", "");
+        if (!authorizeUrl.startsWith("https://")) {
+            throw new IOException("授权初始化响应缺合法的 authorize_url");
+        }
+
+        s.flowId = flowId;
+        s.loginUrl = authorizeUrl;
+        // expires_at 是**秒**；0 表示上游没给，退回 5 分钟。
+        long expiresAtSec = data.optLong("expires_at", 0L);
+        s.expiresAt = expiresAtSec > 0
+                ? expiresAtSec * 1000L
+                : System.currentTimeMillis() + 5L * 60L * 1000L;
+        long interval = data.optLong("poll_interval_sec", 2L);
+        if (interval < 1) interval = 2L;
+        s.pollIntervalMs = Math.max(1000L, Math.min(60_000L, interval * 1000L));
         return s;
     }
 
     // ---- Raccoon ----
 
+    /**
+     * 发起 Raccoon 扫码登录 —— **本地生成 code，不请求任何建码接口**。
+     *
+     * <p>2026-12-14 按 dsh-our-free-model 的 `raccoon-oauth.ts` 对齐。插件是：
+     * <pre>
+     * generateQrCode() = randomBytes(16).toString("hex")     ← 32 位小写 hex
+     * 扫码页 = {apiBase}/login/mp?code=&lt;code&gt;&amp;appname=商汤小浣熊官网
+     * 轮询   = POST {apiBase}/api/web/auth/v1/login_with_qrcode_code  {qrcode_code}
+     * </pre>
+     *
+     * <p>旧实现走的是 `/api/iam/v1/auth/mp/qrcode` 先向服务端申请一个 code，
+     * 再用 `appname=商汤小浣熊`（少「官网」两个字）+ `source=platform` 拼扫码页。
+     * 两条差异都会让扫码页落到不同的前端路由 / 不同的应用标识上 ——
+     * 按用户「全部按插件规格」的决定，这里改用插件的本地生成 + 插件原样的 appname。
+     *
+     * <p>代价要说清：code 是我们自己随机的，如果上游对未登记 code 直接判
+     * 「pending」直到超时，界面就会一直转圈。所以 {@link #pollRaccoon} 里
+     * 对「响应不是 JSON / code≠0」保持 pending 语义（与插件一致），
+     * 同时靠 5 分钟超时兜底，不会无限等。
+     */
     private static LoginSession beginRaccoon() throws IOException {
         LoginProviders.Spec spec = LoginProviders.specOf(LoginProviders.RACCOON);
         if (spec == null) throw new IOException("未知登录类型");
 
-        String url = spec.endpoint + "/api/iam/v1/auth/mp/qrcode";
-        JSONObject body = requestJson("POST", url, spec, null, "{}", TIMEOUT_MS);
-        JSONObject data = body.optJSONObject("data");
-        if (data == null) throw new IOException("创建登录二维码失败：响应缺少 data");
-
         LoginSession s = new LoginSession();
         s.loginType = LoginProviders.RACCOON;
-        s.qrCode = data.optString("qrcode_code", "");
-        String scanPath = data.optString("scan_path", "");
-        if (s.qrCode.isEmpty()) throw new IOException("创建登录二维码失败：缺少 qrcode_code");
-        if (scanPath.isEmpty()) scanPath = "/login/mp";
+        s.qrCode = randomHex64();
+        s.pollIntervalMs = 2000L;
+        // 插件 RACCOON_LOGIN_TIMEOUT_MS = 5 分钟
+        s.expiresAt = System.currentTimeMillis() + 5L * 60L * 1000L;
 
-        long expiresIn = data.optLong("expires_in", 300L);
-        long pollInterval = data.optLong("poll_interval", 2L);
-        s.pollIntervalMs = Math.max(1000L, Math.min(60_000L, pollInterval * 1000L));
-        s.expiresAt = System.currentTimeMillis() + expiresIn * 1000L;
-
-        // 二维码内容 = 扫码页 + code + appname + source（与网页端拼法一致）
-        s.loginUrl = spec.endpoint + scanPath
+        // 扫码页：插件 buildQrImageUrl 的原样拼法（appname 是「商汤小浣熊官网」，
+        // 不带 source 参数 —— 那两个字符正是它选中的前端应用标识）。
+        s.loginUrl = spec.endpoint + "/login/mp"
                 + "?code=" + urlEncode(s.qrCode)
-                + "&appname=" + urlEncode("商汤小浣熊")
-                + "&source=platform";
+                + "&appname=" + urlEncode("商汤小浣熊官网");
         return s;
+    }
+
+    /** 32 位小写 hex（等价插件 `randomBytes(16).toString("hex")`）。 */
+    static String randomHex64() {
+        java.security.SecureRandom rnd = new java.security.SecureRandom();
+        byte[] buf = new byte[16];
+        rnd.nextBytes(buf);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : buf) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     // -----------------------------------------------------------------------
@@ -248,7 +435,108 @@ public final class ChannelLogin {
         if (LoginProviders.RACCOON.equals(session.loginType)) {
             return pollRaccoon(session);
         }
+        if (LoginProviders.MINIMAX.equals(session.loginType)) {
+            return pollMinimax(session);
+        }
         return PollResult.failed("未知登录会话：" + session.loginType);
+    }
+
+    // ---- MiniMax Code ----
+
+    /**
+     * 轮询 MiniMax 设备码。
+     *
+     * <p>上游把「还没授权」表达在三处，**三处都要认**，否则会出现
+     * 「用户明明授权了、App 却说失败」：
+     * <pre>
+     * {"status":"pending"}               HTTP 200
+     * {"error":"authorization_pending"}  HTTP 400
+     * {"error":"slow_down"}              HTTP 400（要拉长轮询间隔）
+     * </pre>
+     * 而真正的失败是 `denied` / `access_denied` / `expired` / `expired_token`。
+     */
+    private static PollResult pollMinimax(LoginSession s) throws IOException {
+        LoginProviders.Spec spec = LoginProviders.specOf(LoginProviders.MINIMAX);
+        if (spec == null) return PollResult.failed("未知登录类型");
+
+        // 设备码自身过期：上游的 expires_in 到了就别再打
+        if (s.expiresAt > 0 && System.currentTimeMillis() > s.expiresAt) {
+            return PollResult.failed("MiniMax 设备码已过期，请重新发起登录");
+        }
+
+        String body = "grant_type=" + urlEncode("urn:ietf:params:oauth:grant-type:device_code")
+                + "&device_code=" + urlEncode(s.nonce)
+                + "&client_id=" + urlEncode(MinimaxBridge.CLIENT_ID)
+                + "&code_verifier=" + urlEncode(s.verifier);
+
+        String url = MinimaxBridge.ACCOUNT_BASE + MinimaxBridge.TOKEN_PATH;
+        HttpResult r = requestForm(url, spec, body);
+
+        JSONObject o = null;
+        try {
+            o = new JSONObject(r.body);
+        } catch (Exception ignore) {
+        }
+        if (o == null) {
+            return PollResult.waiting("等待在浏览器里完成授权…");
+        }
+
+        String status = o.optString("status", "");
+        String error = o.optString("error", "");
+
+        // —— 三种「还没好」 ——
+        if ("pending".equals(status) || "authorization_pending".equals(error)) {
+            return PollResult.waiting("等待在浏览器里完成授权…");
+        }
+        if ("slow_down".equals(status) || "slow_down".equals(error)) {
+            // 上游要求拉长间隔：加到 5 秒，下一轮起生效
+            s.pollIntervalMs = Math.min(60_000L, s.pollIntervalMs + 5000L);
+            return PollResult.waiting("上游要求降低轮询频率，已自动放慢…");
+        }
+        // —— 两种「结束了」 ——
+        if ("denied".equals(status) || "access_denied".equals(status)
+                || "access_denied".equals(error)) {
+            return PollResult.failed("MiniMax 授权被拒绝");
+        }
+        if ("expired".equals(status) || "expired_token".equals(status)
+                || "expired_token".equals(error)) {
+            return PollResult.failed("MiniMax 设备码已过期，请重新发起登录");
+        }
+
+        String access = o.optString("access_token", "");
+        if (access.isEmpty()) {
+            // 既不是 pending 也没有 token：把上游原文带出来，别猜
+            if (r.status < 200 || r.status >= 300) {
+                return PollResult.waiting("MiniMax 返回 HTTP " + r.status
+                        + "，稍后重试" + (r.body.isEmpty() ? "" : "：" + truncateText(r.body, 120)));
+            }
+            return PollResult.waiting("等待在浏览器里完成授权…");
+        }
+
+        String refresh = o.optString("refresh_token", "");
+        if (refresh.isEmpty()) {
+            // 没有 refresh_token 就永远续不了期，宁可当场说清楚
+            return PollResult.failed("MiniMax 令牌响应缺少 refresh_token —— 无法续期，请重新登录");
+        }
+        String tokenType = o.optString("token_type", "");
+        if (!tokenType.isEmpty() && !"bearer".equalsIgnoreCase(tokenType)) {
+            return PollResult.failed("MiniMax 令牌类型异常（token_type=" + tokenType + "）");
+        }
+
+        Channel c = newChannel(LoginProviders.MINIMAX);
+        c.accessToken = access;
+        c.refreshToken = refresh;
+        long expiresIn = o.optLong("expires_in", 0L);
+        // 优先用 JWT 的 exp（更准）；拿不到才用 expires_in 推算
+        long jwtExp = MinimaxBridge.jwtExpiresAt(access);
+        c.expiresAt = jwtExp > 0 ? jwtExp
+                : (expiresIn > 0 ? System.currentTimeMillis() + expiresIn * 1000L : 0L);
+        c.domain = spec.apiDomain;
+        String sub = MinimaxBridge.jwtSubject(access);
+        if (!sub.isEmpty()) c.uid = sub;
+        c.nickname = o.optString("name", o.optString("nickname", ""));
+        finishChannel(c);
+        return PollResult.ok(c, "登录成功");
     }
 
     // ---- Qoder ----
@@ -262,11 +550,24 @@ public final class ChannelLogin {
                 + "&challenge_method=S256";
         String url = spec.openApiBase + "/api/v1/deviceToken/poll?" + query;
 
-        HttpResult result = requestRaw("GET", url, spec, null, null, TIMEOUT_MS);
+        HttpResult result;
+        try {
+            result = requestRaw("GET", url, spec, null, null, TIMEOUT_MS);
+        } catch (IOException e) {
+            // 插件 pollQoderDeviceToken：网络异常累计 5 次才放弃
+            s.pollFailures += 1;
+            if (s.pollFailures >= 5) {
+                return PollResult.failed("无法连接 Qoder 登录服务（连续 " + s.pollFailures + " 次失败）");
+            }
+            return PollResult.waiting("连接 Qoder 登录服务失败，稍后重试（" + s.pollFailures + "/5）");
+        }
+        // 插件收到任何 HTTP 响应都把连续失败计数清零
+        s.pollFailures = 0;
         // 未完成时上游返回 404（实测），不是错误
         if (result.status == 404) return PollResult.waiting("等待在浏览器里完成登录…");
         if (result.status < 200 || result.status >= 300) {
-            return PollResult.waiting("登录服务返回 HTTP " + result.status + "，稍后重试");
+            // 插件对非 404 的非 2xx 直接停止（不再无限重试登录端点）
+            return PollResult.failed("登录服务返回 HTTP " + result.status + "，请稍后重新发起登录");
         }
         JSONObject payload;
         try {
@@ -301,71 +602,128 @@ public final class ChannelLogin {
     // ---- ZCode ----
 
     /**
-     * 用浏览器带回来的 code 换 token。
+     * 轮询 ZCode 的 CLI 授权流（插件的 `pollZcodeLogin`）。
      *
-     * <p>为什么必须让用户把 code 带回来：ZCode 的回调是自定义 scheme
-     * （`zcode://oauth/callback`），浏览器能识别但**只有装了 ZCode 桌面端才有人接**。
-     * 手机上没有任何应用响应它，页面会停在那个地址上 —— 用户从地址栏复制
-     * `?code=…` 回 App 是最短的可走通路径（全程不碰电脑）。
+     * <p>2026-12-14 按 dsh-our-free-model 的 `zcode-login.ts` 重写：不再需要
+     * 用户粘 code，改成按 `flow_id` 轮询，直到 `data.status` 变成 `ready`。
+     *
+     * <pre>
+     * GET https://zcode.z.ai/api/v1/oauth/cli/poll/&lt;flowId&gt;
+     *   Authorization: Bearer &lt;flowSecret&gt;
+     *   User-Agent: ZCode/&lt;ver&gt;，HTTP-Referer: https://zcode.z.ai
+     *   X-ZCode-App-Version: &lt;ver&gt;
+     * → {code:0, data:{status:"pending"|"failed"|"ready",
+     *                 token:&lt;zcodeJwt&gt;,
+     *                 bigmodel:{access_token, refresh_token} 或 zai:{…},
+     *                 user:{user_id, name, email}}}
+     * </pre>
+     *
+     * <p>三类边界要分清（插件里逐条对应）：
+     * <ul>
+     *   <li>HTTP 4xx（除 408/429）= **真的失败**，把上游文案带出来；</li>
+     *   <li>其它非 2xx、非 JSON、`code≠0`、`status=pending` = 继续等；</li>
+     *   <li>`status=ready` 但缺 `token` / `user_id` / 第三方 access_token = 失败
+     *       （缺第三方令牌意味着「授权成功但拿不到业务令牌」，
+     *       静默当成功会让后续每次调用都 401）。</li>
+     * </ul>
+     *
+     * @param code 已废弃（旧流程用）；现在传 null 即可
      */
     private static PollResult exchangeZcode(LoginSession s, String code) throws IOException {
-        if (code == null || code.trim().isEmpty()) {
-            return PollResult.waiting("登录完成后，把地址栏里的 code 复制粘贴到这里");
+        if (s.flowId == null || s.flowId.isEmpty()) {
+            return PollResult.failed("登录会话缺少 flow_id，请重新发起登录");
         }
-        String cleaned = extractCode(code.trim());
-        if (cleaned.isEmpty()) return PollResult.waiting("没读到有效的 code，请重新复制");
+        if (s.expiresAt > 0 && System.currentTimeMillis() > s.expiresAt) {
+            return PollResult.failed("授权已超时，请重新发起登录");
+        }
+        String ver = ZcodeIdentity.appVersion();
+        String url = "https://zcode.z.ai/api/v1/oauth/cli/poll/" + urlEncode(s.flowId);
+
+        HttpResult r;
+        try {
+            r = requestRawWithHeaders("GET", url, null, new String[][]{
+                    {"Authorization", "Bearer " + s.flowSecret},
+                    {"User-Agent", "ZCode/" + ver},
+                    {"HTTP-Referer", "https://zcode.z.ai"},
+                    {"X-ZCode-App-Version", ver},
+            }, 20_000);
+        } catch (IOException e) {
+            // 插件：网络异常一律当 pending（授权过程中偶发失败不该让用户重来）
+            return PollResult.waiting("等待授权完成…");
+        }
+        if (r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429) {
+            return PollResult.failed("轮询被拒（HTTP " + r.status + "）：" + truncateText(r.body, 200));
+        }
+        if (r.status < 200 || r.status >= 300) return PollResult.waiting("等待授权完成…");
+
+        JSONObject body;
+        try {
+            body = new JSONObject(r.body);
+        } catch (Exception e) {
+            return PollResult.waiting("等待授权完成…");
+        }
+        JSONObject data = body.optJSONObject("data");
+        if (body.optInt("code", -1) != 0 || data == null) return PollResult.waiting("等待授权完成…");
+
+        String status = data.optString("status", "");
+        if ("pending".equals(status)) return PollResult.waiting("请在浏览器里完成授权…");
+        if ("failed".equals(status)) return PollResult.failed("授权被拒绝或失败");
+        if (!"ready".equals(status)) {
+            return PollResult.failed("轮询响应状态无法识别：" + status);
+        }
+
+        String zcodeJwt = data.optString("token", "");
+        String bigmodelAccess = tokenOf(data.optJSONObject("bigmodel"));
+        String zaiAccess = tokenOf(data.optJSONObject("zai"));
+        JSONObject user = data.optJSONObject("user");
+        String userId = user == null ? "" : firstNonEmpty(user, "user_id", "id");
+
+        if (zcodeJwt.isEmpty() || userId.isEmpty()) {
+            return PollResult.failed("轮询响应缺关键字段（token / user_id）");
+        }
+        if (bigmodelAccess.isEmpty() && zaiAccess.isEmpty()) {
+            return PollResult.failed("轮询响应缺第三方 access_token（data.zai 与 data.bigmodel 均为空）");
+        }
 
         LoginProviders.Spec spec = LoginProviders.specOf(LoginProviders.ZCODE);
         if (spec == null) return PollResult.failed("未知登录类型");
 
-        JSONObject req = new JSONObject();
-        try {
-            req.put("provider", s.provider);
-            req.put("code", cleaned);
-            req.put("redirect_uri", s.redirectUri);
-            req.put("state", s.state);
-        } catch (Exception ignored) {
-        }
-        String url = "https://zcode.z.ai/api/v1/oauth/token";
-        JSONObject body = requestJson("POST", url, spec, null, req.toString(), TIMEOUT_MS);
-
-        int bizCode = body.optInt("code", 0);
-        if (body.has("code") && bizCode != 0) {
-            return PollResult.failed("登录失败（" + bizCode + "）：" + body.optString("msg", "上游拒绝"));
-        }
-        JSONObject data = body.optJSONObject("data");
-        if (data == null) return PollResult.failed("登录失败：响应缺少 data");
-
-        // BigModel 形态：data.token 是 zcode JWT，data.bigmodel.access_token 是业务令牌
-        String zcodeJwt = data.optString("token", "");
-        JSONObject bigmodel = data.optJSONObject("bigmodel");
-        String business = "";
-        String refresh = "";
-        if (bigmodel != null) {
-            business = firstNonEmpty(bigmodel, "access_token", "accessToken");
-            refresh = firstNonEmpty(bigmodel, "refresh_token", "refreshToken");
-            if (business.isEmpty()) business = zcodeJwt;
-        }
-        // Z.ai（zai）形态：data.access_token 直接可用
-        if (business.isEmpty()) business = firstNonEmpty(data, "access_token", "accessToken");
-        if (business.isEmpty()) business = zcodeJwt;
-        if (business.isEmpty()) return PollResult.failed("登录失败：响应里没有可用令牌");
-
         Channel c = newChannel(LoginProviders.ZCODE);
-        c.accessToken = business;
+        // accessToken 存第三方业务令牌（bigmodel 优先，其次 zai）；
+        // zcodeJwt 单独存 —— 聊天/额度用的是后者，见 proxyChatZcode。
+        c.accessToken = !bigmodelAccess.isEmpty() ? bigmodelAccess : zaiAccess;
         c.zcodeJwt = zcodeJwt;
-        c.refreshToken = refresh;
+        c.refreshToken = refreshOf(data);
         c.domain = spec.apiDomain;
+        c.uid = userId;
         // 设备标识：上游按它做风控，首次生成后**永久复用**。
         // 在登录时落定，后续聊天/额度/领取三条链路都发同一个值。
         c.deviceMid = ZcodeIdentity.deviceMid(c);
-        c.nickname = firstNonEmpty(data, "nickname", "user_name", "userName");
+        c.nickname = user == null ? "" : firstNonEmpty(user, "name", "email");
         if (c.nickname.isEmpty()) c.nickname = LoginProviders.jwtNickname(zcodeJwt);
         // 取不到真实昵称时**留空**，不要把渠道名当昵称存进去 —— 那会让界面显示成「名字 · 名字」
         c.expiresAt = LoginProviders.jwtExpiresAt(zcodeJwt);
 
         finishChannel(c);
         return PollResult.ok(c, "登录成功");
+    }
+
+    /** 从 `{access_token|accessToken}` 取令牌（插件 `pickToken` 同款）。 */
+    private static String tokenOf(JSONObject block) {
+        if (block == null) return "";
+        return firstNonEmpty(block, "access_token", "accessToken");
+    }
+
+    /** 第三方 refresh_token（bigmodel 优先，其次 zai）。 */
+    private static String refreshOf(JSONObject data) {
+        JSONObject bm = data.optJSONObject("bigmodel");
+        if (bm != null) {
+            String r = firstNonEmpty(bm, "refresh_token", "refreshToken");
+            if (!r.isEmpty()) return r;
+        }
+        JSONObject zai = data.optJSONObject("zai");
+        if (zai != null) return firstNonEmpty(zai, "refresh_token", "refreshToken");
+        return "";
     }
 
     /**
@@ -414,13 +772,23 @@ public final class ChannelLogin {
             return PollResult.failed("二维码已过期，请重新发起登录");
         }
 
-        String url = spec.endpoint + "/api/iam/v1/auth/mp/qrcode/login";
+        // 插件用的是 auth 前缀（`/api/web/auth/v1`）+ `/login_with_qrcode_code`，
+        // 不是旧的 iam 建码接口。请求体只有 `{qrcode_code}`，且**不带任何身份头**
+        // （这正是「扫码前还没有令牌」的那一步）。
+        String url = spec.endpoint + "/api/web/auth/v1/login_with_qrcode_code";
         JSONObject req = new JSONObject();
         try {
             req.put("qrcode_code", s.qrCode);
         } catch (Exception ignored) {
         }
-        JSONObject body = requestJson("POST", url, spec, null, req.toString(), TIMEOUT_MS);
+        JSONObject body;
+        try {
+            body = requestJson("POST", url, spec, null, req.toString(), TIMEOUT_MS);
+        } catch (IOException e) {
+            // 插件：这一跳任何网络/解析失败都当 pending（`catch { return {status:"pending"} }`）——
+            // 扫码过程中偶发失败不该让用户重来一次。
+            return PollResult.waiting("等待扫码…");
+        }
         JSONObject data = body.optJSONObject("data");
         if (data == null) return PollResult.waiting("等待扫码…");
 
@@ -460,11 +828,18 @@ public final class ChannelLogin {
         return PollResult.ok(c, "登录成功");
     }
 
-    /** Raccoon 账号信息（昵称 / 组织标识）。 */
+    /**
+     * Raccoon 账号信息（昵称 / 组织标识）。
+     *
+     * <p>2026-12-15 再按插件细分：`user_info` 用 `raccoonHeaders(credential)`，
+     * 有 Content-Type、**没有**平台/版本（那两项只给积分接口）；设备 ID 有才发。
+     * 不混 WorkBuddy 的通用头。
+     */
     private static JSONObject fetchRaccoonUserInfo(Channel channel, LoginProviders.Spec spec) throws IOException {
         String url = spec.endpoint + "/api/web/auth/v1/user_info";
         try {
-            JSONObject body = requestJson("GET", url, spec, channel, null, 12_000);
+            JSONObject body = LoginProviders.requestRaccoon("GET", url, channel, null,
+                    12_000, false, channel.raccoonDeviceId);
             return body.optJSONObject("data");
         } catch (IOException e) {
             return null;
@@ -487,7 +862,55 @@ public final class ChannelLogin {
         }
         if (LoginProviders.ZCODE.equals(channel.loginType)) return refreshZcode(channel);
         if (LoginProviders.RACCOON.equals(channel.loginType)) return refreshRaccoon(channel);
+        if (LoginProviders.MINIMAX.equals(channel.loginType)) return refreshMinimax(channel);
         return null;
+    }
+
+    /**
+     * MiniMax 的 OAuth 续期（`grant_type=refresh_token`）。
+     *
+     * <p>与登录同一个端点、同样是 form-urlencoded。三条判定要注意：
+     * <ul>
+     *   <li>`scope` 与 `audience` 必须一起带 —— 少了换到的令牌 scope 不含
+     *       `agent.default`，聊天会被拒；</li>
+     *   <li>响应可能不给新的 `refresh_token`，那就**保留旧的**（不能清空）；</li>
+     *   <li>`token_type` 不是 Bearer 属于异常，宁可返回 null 让界面提示重登录。</li>
+     * </ul>
+     */
+    private static Channel refreshMinimax(Channel channel) throws IOException {
+        if (channel.refreshToken == null || channel.refreshToken.isEmpty()) return null;
+        LoginProviders.Spec spec = LoginProviders.specOf(LoginProviders.MINIMAX);
+        if (spec == null) return null;
+
+        String form = "grant_type=refresh_token"
+                + "&refresh_token=" + urlEncode(channel.refreshToken)
+                + "&client_id=" + urlEncode(MinimaxBridge.CLIENT_ID)
+                + "&scope=" + urlEncode(MinimaxBridge.SCOPE)
+                + "&audience=" + urlEncode(MinimaxBridge.AUDIENCE);
+
+        String url = MinimaxBridge.ACCOUNT_BASE + MinimaxBridge.TOKEN_PATH;
+        HttpResult r = requestForm(url, spec, form);
+        if (r.status < 200 || r.status >= 300) return null;
+        JSONObject body;
+        try {
+            body = new JSONObject(r.body);
+        } catch (Exception e) {
+            return null;
+        }
+        String access = body.optString("access_token", "");
+        if (access.isEmpty()) return null;
+        String tokenType = body.optString("token_type", "");
+        if (!tokenType.isEmpty() && !"bearer".equalsIgnoreCase(tokenType)) return null;
+
+        Channel c = copyOf(channel);
+        c.accessToken = access;
+        String nextRefresh = body.optString("refresh_token", "");
+        if (!nextRefresh.isEmpty()) c.refreshToken = nextRefresh;
+        long expiresIn = body.optLong("expires_in", 0L);
+        long jwtExp = MinimaxBridge.jwtExpiresAt(access);
+        c.expiresAt = jwtExp > 0 ? jwtExp
+                : (expiresIn > 0 ? System.currentTimeMillis() + expiresIn * 1000L : 0L);
+        return c;
     }
 
     private static Channel refreshQoder(Channel channel) throws IOException {
@@ -502,7 +925,13 @@ public final class ChannelLogin {
         } catch (Exception ignored) {
         }
         String url = spec.openApiBase + "/api/v1/deviceToken/refresh";
-        HttpResult r = requestRaw("POST", url, spec, channel, req.toString(), TIMEOUT_MS);
+        // 插件 refreshCredential：Content-Type / Accept / User-Agent: qoder/1.0.0，
+        // **不带 Authorization**（凭据就是 body 里的 refresh_token）。
+        HttpResult r = requestRawWithHeaders("POST", url, req.toString(), new String[][]{
+                {"Content-Type", "application/json"},
+                {"Accept", "application/json"},
+                {"User-Agent", "qoder/1.0.0"},
+        }, TIMEOUT_MS);
         if (r.status < 200 || r.status >= 300) return null;
         JSONObject body;
         try {
@@ -540,6 +969,8 @@ public final class ChannelLogin {
         } catch (Exception ignored) {
         }
         String url = spec.endpoint + "/api/web/auth/v1/refresh";
+        // 插件 refreshRaccoonCredential 走 postJson：只有 Content-Type，
+        // **不带 Authorization**（凭据就是 refresh_token 本身），也不带平台/版本。
         HttpResult r = requestRaw("POST", url, spec, null, req.toString(), TIMEOUT_MS);
         if (r.status < 200 || r.status >= 300) return null;
         JSONObject body;
@@ -787,6 +1218,18 @@ public final class ChannelLogin {
                     conn.setRequestProperty("X-Org-Code", credential.officeIdentity);
                 }
             }
+            // 指纹伪装：登录 / 续期 / 探测三条路径共用本方法，接一次就全覆盖。
+            // credential 为空时（登录早期）按 spec 的 loginType 取画像 ——
+            // 目标是「登录用的客户端」与「聊天用的客户端」是同一个人。
+            if (credential != null) {
+                Fingerprint.apply(conn, credential);
+            } else {
+                for (String[] h : Fingerprint.extraFor(spec == null ? "" : spec.loginType)) {
+                    if (h != null && h.length >= 2 && conn.getRequestProperty(h[0]) == null) {
+                        conn.setRequestProperty(h[0], h[1]);
+                    }
+                }
+            }
             if (body != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -809,6 +1252,99 @@ public final class ChannelLogin {
     private static String shrink(String text) {
         String t = text == null ? "" : text.replaceAll("\\s+", " ").trim();
         return t.length() <= 200 ? t : t.substring(0, 200) + "…";
+    }
+
+    /**
+     * 只发**显式给定**的请求头（不掺任何渠道默认头）。
+     *
+     * <p>为什么需要它：ZCode 的 CLI 授权流是插件里唯一一条「头集合完全手写」的
+     * 链路 —— `Authorization: Bearer &lt;flowSecret&gt;` / `User-Agent: ZCode/&lt;ver&gt;` /
+     * `HTTP-Referer` / `X-ZCode-App-Version` / `X-Platform: win32`。若复用
+     * {@link #requestRaw}（它会发 `Accept`、Spec UA，还会调
+     * {@code Fingerprint.apply} 补 `Accept-Language` 等），这条请求就会带上
+     * 官方 CLI 登录时**不会出现**的头。按用户「全部按插件规格」的决定，
+     * 这里做一条干净的通道，只发调用方给的那几个。
+     *
+     * @param headers 二维数组 {{name, value}, …}
+     */
+    static HttpResult requestRawWithHeaders(String method, String url, String body,
+                                            String[][] headers, int timeoutMs) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            if (headers != null) {
+                for (String[] h : headers) {
+                    if (h != null && h.length >= 2) conn.setRequestProperty(h[0], h[1]);
+                }
+            }
+            if (body != null) {
+                conn.setDoOutput(true);
+                OutputStream os = conn.getOutputStream();
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                os.close();
+            }
+            HttpResult r = new HttpResult();
+            r.status = conn.getResponseCode();
+            InputStream is = r.status >= 200 && r.status < 300
+                    ? conn.getInputStream() : conn.getErrorStream();
+            r.body = is == null ? "" : new String(readAll(is), StandardCharsets.UTF_8);
+            return r;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * `application/x-www-form-urlencoded` 的 POST（MiniMax OAuth 专用）。
+     *
+     * <p>为什么不复用 {@link #requestRaw}：那个方法写死了
+     * `Content-Type: application/json`。MiniMax 的 OAuth 端点只接受表单编码，
+     * 发 JSON 会回 400 —— 而 400 的文案里不会说「content-type 不对」，
+     * 看起来像参数问题，很容易被误判成 `client_id` 写错。
+     */
+    static HttpResult requestForm(String url, LoginProviders.Spec spec, String formBody) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(TIMEOUT_MS);
+            conn.setReadTimeout(TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            conn.setRequestProperty("User-Agent", spec == null ? "MobileModelHub/1.0" : spec.userAgent);
+            // 指纹伪装：OAuth 换令牌 / 续期（MiniMax 走表单编码）。
+            // 这里没有渠道对象，按 spec 的 loginType 取画像。
+            for (String[] h : Fingerprint.extraFor(spec == null ? "" : spec.loginType)) {
+                if (h != null && h.length >= 2 && conn.getRequestProperty(h[0]) == null) {
+                    conn.setRequestProperty(h[0], h[1]);
+                }
+            }
+            byte[] bytes = formBody == null ? new byte[0] : formBody.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+            HttpResult r = new HttpResult();
+            r.status = conn.getResponseCode();
+            InputStream is = r.status >= 200 && r.status < 300
+                    ? conn.getInputStream() : conn.getErrorStream();
+            r.body = is == null ? "" : new String(readAll(is), StandardCharsets.UTF_8);
+            return r;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 截断到 n 个字符（带省略号），用于错误文案。 */
+    static String truncateText(String text, int n) {
+        String t = text == null ? "" : text.replaceAll("\\s+", " ").trim();
+        return t.length() <= n ? t : t.substring(0, n) + "…";
     }
 
     static byte[] readAll(InputStream in) throws IOException {

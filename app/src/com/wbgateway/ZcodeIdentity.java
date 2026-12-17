@@ -6,7 +6,6 @@ import org.json.JSONObject;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
-import java.util.TimeZone;
 import java.util.UUID;
 
 /**
@@ -41,25 +40,68 @@ public final class ZcodeIdentity {
     /**
      * 兜底版本号。
      *
-     * <p>取 2026-11-14 实测的线上最新版。真机上会被
-     * {@link #appVersion()} 拉到的动态值覆盖。
+     * <p>2026-12-14 按 dsh-our-free-model 的 channel-pack 规格对齐：插件的
+     * {@code ZCODE_APP_VERSION_FALLBACK} 是 `3.14.3`（原值 `3.18.2` 来自另一轮
+     * 线上实测）。真机上 {@link #appVersion()} 仍会优先用线上最新版。
      */
-    static final String FALLBACK_VERSION = "3.18.2";
+    static final String FALLBACK_VERSION = "3.14.3";
 
-    /** 平台标识：客户端原值是 `process.platform-process.arch`，手机上报成 android 才符合事实。 */
-    static final String PLATFORM = "android-arm64";
+    /**
+     * 平台标识：插件的 `zcodePlatformKey()` 是 `${process.platform}-${process.arch}`，
+     * 桌面客户端取值 `win32-x64`（原来如实上报 `android-arm64` —— 官方没有手机版，
+     * 聊天虽可通，但所有身份头必须与 UA 声称的桌面客户端自洽）。
+     */
+    static final String PLATFORM = "win32-x64";
+
+    /** `X-Os-Category`：插件 `buildZcodeHeaders` 的固定值 `windows`。 */
+    static final String OS_CATEGORY = "windows";
+
+    /** `X-Title`（旧实现有、插件无；保留常量仅为兼容旧调用）。 */
+    static final String TITLE = "Z Code@win32";
 
     /** 动态版本的缓存时长：一天足够（官方不会一天升两次）。 */
     private static final long CONFIG_TTL_MS = 24L * 60L * 60L * 1000L;
 
+    /**
+     * 拉取**失败**（网络不通 / 非 2xx / 返回里没有 configs）后的重试间隔。
+     *
+     * <p>与 {@link #CONFIG_TTL_MS} 分开：成功才缓存一天，失败只退避一分钟。
+     */
+    private static final long CONFIG_RETRY_MS = 60_000L;
+
     private static String cachedVersion = "";
     private static long configFetchedAt = 0L;
+    /** 上一次拉取是否失败（决定走一分钟退避而不是一天的 TTL）。 */
+    private static boolean configFetchFailed = false;
 
     /** 免鉴权配置里的验证码参数（sceneId / region / prefix）。 */
     private static JSONObject cachedCaptcha = null;
 
     /** 免鉴权配置里的免费额度覆盖的模型（`startPlanPreview.entitlements`）。 */
     private static java.util.List<String> cachedStartPlanModels = null;
+
+    /**
+     * 免鉴权配置里的**客户端内置模型**（`data.builtinModels`）。
+     *
+     * <p>2026-12-14 按 dsh-our-free-model 的 {@code fetchZcodeModels} 新增：
+     * 插件选模型用的是这一份（`parsed.data.builtinModels`，数组或对象皆可），
+     * 而不是 `startPlanPreview.entitlements`（后者是「免费额度覆盖哪些」，
+     * 与「客户端能选哪些」是两个概念）。
+     */
+    private static java.util.List<String> cachedBuiltinModels = null;
+
+    /**
+     * 客户端内置模型清单（插件 {@code fetchZcodeModels} 的同一来源）。
+     *
+     * @return 模型 id 列表；拿不到返回空列表（调用方退回 startPlan / 兜底表）
+     */
+    public static java.util.List<String> builtinModels() {
+        ensureConfig();
+        if (cachedBuiltinModels == null || cachedBuiltinModels.isEmpty()) {
+            return new java.util.ArrayList<>();
+        }
+        return new java.util.ArrayList<>(cachedBuiltinModels);
+    }
 
     /**
      * **免费额度实际覆盖的模型**（按线上配置动态读）。
@@ -95,6 +137,26 @@ public final class ZcodeIdentity {
     public static boolean hasLiveStartPlan() {
         ensureConfig();
         return cachedStartPlanModels != null && !cachedStartPlanModels.isEmpty();
+    }
+
+    /** 从一条 builtinModels 记录里取模型 id（`modelId` 优先，其次 `id`）。 */
+    private static String modelIdOf(Object raw) {
+        if (!(raw instanceof JSONObject)) return "";
+        JSONObject o = (JSONObject) raw;
+        String id = o.optString("modelId", "");
+        if (id.isEmpty()) id = o.optString("id", "");
+        return id.trim();
+    }
+
+    /** 把一条 builtinModels 记录（对象或纯字符串）收进清单。 */
+    private static void addZcodeModelId(java.util.List<String> out, Object raw) {
+        String id;
+        if (raw instanceof String) {
+            id = ((String) raw).trim();
+        } else {
+            id = modelIdOf(raw);
+        }
+        if (!id.isEmpty() && !out.contains(id)) out.add(id);
     }
 
     /**
@@ -148,31 +210,65 @@ public final class ZcodeIdentity {
         boolean haveAll = !cachedVersion.isEmpty()
                 && cachedStartPlanModels != null && !cachedStartPlanModels.isEmpty();
         if (now - configFetchedAt < CONFIG_TTL_MS && haveAll) return;
-        configFetchedAt = now;   // 先记时间：失败也退避一天，避免每次点击都卡一秒
+        // 失败退避。
+        //
+        // ⚠ 上面那行注释写着「失败也退避一天」，但跳过条件要求 `haveAll`：
+        //   拉取失败时版本号与模型表都是空的，`haveAll` 恒为 false，于是
+        //   **每一次调用都会重新发起请求** —— 聊天路径上 `headersFor()` →
+        //   `appVersion()` → `ensureConfig()`，表现是「只要这个接口不通，
+        //   每条聊天请求都先同步卡一次网络（最长 10 秒超时）再发出去」，
+        //   同时还在向这个接口一遍遍地打请求。
+        //   实测（桌面、把该地址指向不可达端口）：首字节因此多了约 21 ms，
+        //   真机上如果接口变慢，多出来的是一整个往返甚至超时。
+        //
+        // 这里不退避一整天：离线打开 App 是常见情形，一天意味着接下来
+        // 24 小时都钉在兜底版本上（领取活动有「客户端版本 ≥ 最低要求」的前置）。
+        // 取一分钟：网络恢复后最迟一分钟就跟上，而接口持续不通时
+        // 每分钟最多同步等它一次。
+        if (configFetchFailed && now - configFetchedAt < CONFIG_RETRY_MS) return;
+        configFetchedAt = now;   // 先记时间：失败也退避，避免每次调用都卡一次
+        configFetchFailed = true; // 先假定失败：只有真的拿到 configs 才清掉
         try {
-            String url = BASE + "/api/v1/client/configs?app_version=" + FALLBACK_VERSION;
-            // ⚠ 这个接口**不能带 `X-Platform: android-arm64`** —— 上游只认桌面平台，
-            // 手机平台会直接返回 `400 {"code":3001,"msg":"parameter error"}`。
-            // 实测（2026-11-14）：
-            //     android-arm64  → 400 / 3001
-            //     win32-x64      → 200
-            //     darwin-arm64   → 200
-            //     linux-x64      → 200
-            //     不带该头        → 200
-            // 这里取「不带该头」：既不谎报桌面平台，也能拿到配置。
-            // 注意这只适用于 configs 这个**读配置**接口；真正调模型/额度时
-            // 仍如实上报 android（见 headers()），那是用户设备的真实情况。
+            String url = BASE + "/api/v1/client/configs?app_version="
+                    + FALLBACK_VERSION + "&platform=unknown";
+            // 2026-12-14 按 dsh-our-free-model channel-pack 对齐：插件用
+            // `app_version=…&platform=unknown` 且**带 X-Platform: win32-x64**。
+            // 旧实现的实测表（android-arm64 → 400 / 3001；win32-x64/darwin-arm64/
+            // linux-x64/不带 → 200）已经因平台统一到桌面而不再触发。
             Http.Resp r = Http.get(url, configsHeaders(), 10_000);
             if (!r.ok()) return;
             JSONObject resp = new JSONObject(r.body);
             JSONObject data = resp.optJSONObject("data");
             JSONObject configs = data == null ? null : data.optJSONObject("configs");
             if (configs == null) return;
+            // 接口本身是通的：此后按「成不成功」的规则走（数据齐 → 一天；不齐 → 照旧重试）
+            configFetchFailed = false;
             // 上游会下发「当前客户端版本」；字段名在几版里变过，都试一遍。
             String ver = firstNonEmpty(configs, "appVersion", "app_version", "latestVersion", "version");
             if (isPrintableAscii(ver)) cachedVersion = ver.trim();
             JSONObject captcha = configs.optJSONObject("captcha");
             if (captcha != null) cachedCaptcha = captcha;
+            // 客户端内置模型：插件 fetchZcodeModels 的同一来源（`data.builtinModels`，
+            // 数组或「id → 对象」映射两种形态都认）。
+            Object rawBuiltin = data.opt("builtinModels");
+            java.util.List<String> builtin = new java.util.ArrayList<>();
+            if (rawBuiltin instanceof org.json.JSONArray) {
+                org.json.JSONArray arr = (org.json.JSONArray) rawBuiltin;
+                for (int i = 0; i < arr.length(); i += 1) {
+                    addZcodeModelId(builtin, arr.opt(i));
+                }
+            } else if (rawBuiltin instanceof JSONObject) {
+                JSONObject obj = (JSONObject) rawBuiltin;
+                java.util.Iterator<String> it = obj.keys();
+                while (it != null && it.hasNext()) {
+                    String key = it.next();
+                    // 映射形态的键就是 id，值里也可能带 modelId / id
+                    String fromValue = modelIdOf(obj.opt(key));
+                    String id = fromValue.isEmpty() ? key : fromValue;
+                    if (!id.isEmpty() && !builtin.contains(id)) builtin.add(id);
+                }
+            }
+            if (!builtin.isEmpty()) cachedBuiltinModels = builtin;
             // 免费额度覆盖的模型：界面的模型清单直接用它，
             // 不再由代码写死（写死会与上游调整脱节）
             JSONObject preview = configs.optJSONObject("startPlanPreview");
@@ -248,22 +344,25 @@ public final class ZcodeIdentity {
     // -----------------------------------------------------------------------
 
     /**
-     * `client/configs` 专用的请求头：**不带 `X-Platform`**。
+     * `client/configs` 专用的请求头。
      *
-     * <p>原因见 {@link #ensureConfig()} 里的实测表 —— 这个接口对
-     * `android-arm64` 返回 `3001 parameter error`，只认桌面平台或干脆不传。
-     * 刻意选「不传」而不是伪造成 `win32-x64`：不谎报平台，同时也能拿到配置。
+     * <p>2026-12-14 按 dsh-our-free-model 的 channel-pack 对齐：插件发的是
+     * `buildZcodeHeaders(..., { json: false })` —— **带 X-Platform**（桌面值
+     * `win32-x64`）。旧实现刻意「不带该头」是当年为绕开手机的 android 平台
+     * 被判 400 的权宜之计（见 {@link #ensureConfig()} 的实测表）；现在平台
+     * 统一到桌面后不再需要绕。
      */
     public static String[][] configsHeaders() {
         return new String[][]{
                 {"Accept", "application/json"},
                 {"User-Agent", "ZCode/" + FALLBACK_VERSION},
+                {"HTTP-Referer", "https://zcode.z.ai"},
                 {"X-ZCode-App-Version", FALLBACK_VERSION},
-                {"X-ZCode-Agent", "glm"},
                 {"X-Release-Channel", "stable"},
                 {"X-Client-Language", "zh-CN"},
-                {"X-Title", "Z Code@android"},
-                {"HTTP-Referer", "https://zcode.z.ai/"},
+                {"X-Client-Timezone", "Asia/Shanghai"},
+                {"X-Platform", PLATFORM},
+                {"X-Os-Category", OS_CATEGORY},
         };
     }
 
@@ -276,17 +375,23 @@ public final class ZcodeIdentity {
     public static String[][] headers(String version, String device) {
         String ver = version == null || version.trim().isEmpty() ? appVersion() : version.trim();
         String platform = PLATFORM;
+        // ⚠ 2026-12-14 按 dsh-our-free-model channel-pack 的 buildZcodeHeaders 对齐：
+        //   - X-Platform 是 `${process.platform}-${process.arch}` → 桌面 `win32-x64`
+        //   - X-Os-Category 是固定 `windows`
+        //   - 没有 X-ZCode-Agent / X-Title（旧实现多发的两个，插件不发）
+        //   - 时区固定 `Asia/Shanghai`（插件固定值，不随系统时区）
+        //   - HTTP-Referer 不带尾部斜杠（插件为 ZCODE_ORIGIN 原值）
+        //   - 补上 anthropic-version
         String[][] base = new String[][]{
                 {"User-Agent", "ZCode/" + ver},
+                {"HTTP-Referer", "https://zcode.z.ai"},
                 {"X-ZCode-App-Version", ver},
-                {"X-ZCode-Agent", "glm"},
-                {"X-Platform", platform},
-                {"X-Os-Category", "android"},
                 {"X-Release-Channel", "stable"},
                 {"X-Client-Language", "zh-CN"},
-                {"X-Client-Timezone", TimeZone.getDefault().getID()},
-                {"X-Title", "Z Code@android"},
-                {"HTTP-Referer", "https://zcode.z.ai/"},
+                {"X-Client-Timezone", "Asia/Shanghai"},
+                {"X-Platform", platform},
+                {"X-Os-Category", OS_CATEGORY},
+                {"anthropic-version", "2023-06-01"},
         };
         if (device == null || device.trim().isEmpty()) return base;
         String[][] withDevice = new String[base.length + 1][];
@@ -295,9 +400,28 @@ public final class ZcodeIdentity {
         return withDevice;
     }
 
-    /** 快捷：带渠道设备标识的身份头。 */
+    /**
+     * 快捷：带渠道设备标识的身份头。
+     *
+     * <p>**这是聊天 / 额度 / 领取 / 签到四条链路唯一的身份头出口** ——
+     * 之所以强调：{@code client/configs} 那条链路刻意用
+     * {@link #configsHeaders()}（不带 {@code X-Platform}），两个出口分别承担
+     * 「必须如实」和「必须不带」两种相反要求，不要合并。
+     */
     public static String[][] headersFor(Channel channel) {
         return headers("", deviceMid(channel));
+    }
+
+    /**
+     * 身份头 + 指纹伪装（出站前的最后一道）。
+     *
+     * <p>单独给一个方法而不是把 {@link Fingerprint#apply} 塞进
+     * {@link #headersFor}：那个方法被 {@code VerifyZcodePlan} 逐条断言过
+     * （验的就是「身份套装齐全」），在它内部悄悄多补头会让断言对象漂移 ——
+     * 验证一旦对不上实现，就会变成「改验证去迁就代码」。
+     */
+    public static String[][] shapedHeadersFor(Channel channel) {
+        return Fingerprint.append(headersFor(channel), Fingerprint.extra(channel));
     }
 
     // -----------------------------------------------------------------------
@@ -439,4 +563,3 @@ public final class ZcodeIdentity {
     }
 
 }
-

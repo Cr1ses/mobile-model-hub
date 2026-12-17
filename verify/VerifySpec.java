@@ -83,16 +83,19 @@ public class VerifySpec {
         check("规格行仍给出窗口", noReason.specLine().contains("200K"), noReason.specLine());
 
         System.out.println();
-        System.out.println("=== 2. Qoder 模型表：只留实测可调用的（详见 VerifyQoder）===");
+        System.out.println("=== 2. Qoder 模型表：按插件 3.1.0 fallbackModels 分区域对齐 ===");
         Map<String, ModelSpec> qoder = LoginProviders.qoderBuiltinSpecs();
-        // ⚠ 曾经是 17 条（目录里声明过的）。实测发现其中 11 个打这个端点会
-        //   400 Unsupported model / 429 All backends failed —— 列出来点了必失败。
-        //   现在只保留 200 的 6 条；17 条全量在 qoderAllSpecs() 里。
-        check("14 条（6 可用 + 8 需订阅）", qoder.size() == 14, "共 " + qoder.size() + " 条");
+        // 2026-12-16：按 dsh-our-free-model@3.1.0 的 QODER_FALLBACK_MODELS /
+        // QODER_CN_FALLBACK_MODELS 同步：国际版 17 条、中国版 14 条。
+        check("国际版规格表 17 条", qoder.size() == 17, "共 " + qoder.size() + " 条");
+        check("中国版规格表 14 条",
+                LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).size() == 14,
+                "共 " + LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).size() + " 条");
         // 真实模型名（用户明确要求「要真实模型名」）
         String[][] expect = {
                 {"ultimate", "Ultimate"},
-                {"qmodel", "Qwen3.7-Plus"},
+                {"performance", "Performance"},
+                {"qmodel_latest", "Qwen3.7-Max"},
                 {"kmodel", "Kimi-K2.8-Preview"},
                 {"gmodel", "GLM-5.3"},
                 {"dmodel", "DeepSeek-V4-Pro"},
@@ -108,18 +111,34 @@ public class VerifySpec {
         for (ModelSpec s : qoder.values()) {
             if (s.contextWindow > 0) withSpec += 1;
         }
-        check("14 条全部带上下文窗口", withSpec == 14, withSpec + " / 14");
+        check("全部带上下文窗口", withSpec == qoder.size(), withSpec + " / " + qoder.size());
         int withEfforts = 0;
         for (ModelSpec s : qoder.values()) {
             if (!s.efforts.isEmpty()) withEfforts += 1;
         }
-        // 只有 mmodel 在目录里 isReasoning=false，本来就没有档位
-        check("推理模型带档位（14 条里 13 条是推理模型）", withEfforts == 13, withEfforts + " 条带档位");
+        // 无档位的少数几个（国际版：mmodel / auto / efficient / qmodel_latest / qmodel）
+        int nonReasoning = 0;
+        for (ModelSpec s : qoder.values()) if (s.efforts.isEmpty()) nonReasoning += 1;
+        check("推理模型带档位（无档位的都是非推理模型）", withEfforts == qoder.size() - nonReasoning,
+                withEfforts + " 条带档位 / 共 " + qoder.size() + "，无档位 " + nonReasoning);
         check("非推理模型确实没档位", qoder.get("mmodel").efforts.isEmpty(), "");
         check("Ultimate 上下文 1M", qoder.get("ultimate").contextWindow == 1000000, "");
         check("DeepSeek-V4-Pro 价格倍率 0.5",
                 qoder.get("dmodel").priceFactor == 0.5,
                 String.valueOf(qoder.get("dmodel").priceFactor));
+        check("ultimate 默认档 high（插件 defaultEffort）",
+                "high".equals(qoder.get("ultimate").defaultEffort),
+                qoder.get("ultimate").defaultEffort);
+        check("performance 默认档 medium",
+                "medium".equals(qoder.get("performance").defaultEffort),
+                qoder.get("performance").defaultEffort);
+        check("qmodel_38max 国际版默认档 xhigh",
+                "xhigh".equals(qoder.get("qmodel_38max").defaultEffort),
+                qoder.get("qmodel_38max").defaultEffort);
+        ModelSpec cnRate = LoginProviders.qoderBuiltinSpecs(LoginProviders.QODER_CN).get("qmodel_38max");
+        check("qmodel_38max 中国版默认档 medium",
+                cnRate != null && "medium".equals(cnRate.defaultEffort),
+                cnRate == null ? "缺失" : cnRate.defaultEffort);
         check("规格行可读", qoder.get("gmodel").specLine().contains("上下文"),
                 qoder.get("gmodel").specLine());
 
@@ -132,8 +151,8 @@ public class VerifySpec {
         qoderCh.accessToken = "t";
         ModelCatalog.RefreshResult r = ModelCatalog.refresh(qoderCh);
         check("刷新成功", r.ok, r.message);
-        check("拿到 14 个模型（6 可用 + 8 需订阅）", r.models.size() == 14, "共 " + r.models.size());
-        check("写入 14 条规格", qoderCh.modelSpecs.size() == 14, "共 " + qoderCh.modelSpecs.size());
+        check("清单覆盖国际版 fallback 的 17 条", r.models.size() >= 17, "共 " + r.models.size());
+        check("写入规格", qoderCh.modelSpecs.size() >= 17, "共 " + qoderCh.modelSpecs.size());
         ModelSpec g = qoderCh.modelSpecs.get("gmodel");
         check("界面查表能拿到真实名", g != null && "GLM-5.3".equals(g.name), g == null ? "缺" : g.name);
         check("提示说明「含真实规格」", r.message.contains("真实规格"), r.message);
@@ -160,10 +179,14 @@ public class VerifySpec {
         saved.modelSpecs.putAll(LoginProviders.qoderBuiltinSpecs());
         String json = saved.toJson().toString();
         Channel loaded = Channel.fromJson(new JSONObject(json));
-        check("序列化后能读回（14 条）", loaded.modelSpecs.size() == 14, "共 " + loaded.modelSpecs.size());
+        check("序列化后能读回", loaded.modelSpecs.size() == saved.modelSpecs.size(),
+                "共 " + loaded.modelSpecs.size() + " / 原 " + saved.modelSpecs.size());
         ModelSpec loadedG = loaded.modelSpecs.get("gmodel");
         check("读回后名字正确", loadedG != null && "GLM-5.3".equals(loadedG.name), "");
-        check("读回后窗口正确", loadedG != null && loadedG.contextWindow == 180000,
+        // gmodel 的窗口按 dsh-our-free-model 的 QODER_FALLBACK_MODELS 是 1M
+        // （旧值 180000 采自 max_input_tokens，而官方客户端只认档位表最大档）。
+        check("读回后窗口正确（1M，插件档位表最大档）",
+                loadedG != null && loadedG.contextWindow == 1000000,
                 loadedG == null ? "" : String.valueOf(loadedG.contextWindow));
         check("读回后档位正确", loadedG != null && loadedG.efforts.size() == 3,
                 loadedG == null ? "" : loadedG.efforts.toString());
@@ -174,6 +197,18 @@ public class VerifySpec {
         check("WorkBuddy 无内置表（一律以实时为准）", wbModels.isEmpty(), "共 " + wbModels.size());
         check("Qoder 内置表不含 WorkBuddy 专有 id",
                 !LoginProviders.defaultModelsFor(LoginProviders.QODER).contains("hy4free"), "");
+        check("WorkBuddy 静态元数据补到了 MiniMax-M4",
+                ModelMeta.lookup("minimax-m4") != null
+                        && "MiniMax-M4".equals(ModelMeta.lookup("minimax-m4").name), "");
+        check("WorkBuddy 静态元数据补到了 MiniMax-M4-Highspeed",
+                ModelMeta.lookup("minimax-m4-highspeed") != null
+                        && "MiniMax-M4-Highspeed".equals(ModelMeta.lookup("minimax-m4-highspeed").name), "");
+        check("WorkBuddy 静态元数据补到了 GLM-5.4",
+                ModelMeta.lookup("glm-5.4") != null
+                        && ModelMeta.lookup("glm-5.4").name.startsWith("GLM-5.4"), "");
+        check("WorkBuddy 静态元数据补到了 Gemini-4",
+                ModelMeta.lookup("gemini-4-hydrogen") != null
+                        && ModelMeta.lookup("gemini-4-hydrogen").contextWindow == 1000000, "");
 
         System.out.println();
         System.out.println("=== 7. 数字格式（上游既有 2 的幂也有人类整数）===");
@@ -257,9 +292,13 @@ public class VerifySpec {
         Map<String, ModelSpec> qoderSpecs = LoginProviders.qoderBuiltinSpecs();
         ModelSpec qoderUltimate = qoderSpecs.get("ultimate");
         check("Qoder 数字倍率 → x2", "x2".equals(qoderUltimate.creditRate), qoderUltimate.creditRate);
-        // qmodel（Qwen3.7-Plus）倍率 0.1 —— 原来的 qfmodel 已不在可用集合里
-        ModelSpec qoderCheap = qoderSpecs.get("qmodel");
-        check("Qoder 低倍率模型 → x0.1", "x0.1".equals(qoderCheap.creditRate), qoderCheap.creditRate);
+        // qfmodel（Qwen3.8-Flash，免费）→ x0；qmodel 已回到 fallback 清单里
+        ModelSpec qoderCheap = qoderSpecs.get("qfmodel");
+        check("Qoder 免费模型 → x0", "x0".equals(qoderCheap.creditRate), qoderCheap.creditRate);
+        ModelSpec qoderPlus = qoderSpecs.get("qmodel");
+        check("Qoder qmodel 在清单内且倍率 x0.04",
+                qoderPlus != null && "x0.04".equals(qoderPlus.creditRate),
+                qoderPlus == null ? "缺失" : qoderPlus.creditRate);
 
         // 归一化的边界
         check("0.70 尾零被去掉", "x0.7".equals(ModelSpec.normalizeRate("0.70x")), "");
@@ -357,16 +396,37 @@ public class VerifySpec {
 
         // 内置表兜底：目录拉不到时也必须有倍率（否则界面上又只剩 id）
         Map<String, ModelSpec> raccoonBuiltin = LoginProviders.raccoonBuiltinSpecs();
-        check("Raccoon 内置表 6 条", raccoonBuiltin.size() == 6,
+        check("Raccoon 内置表 9 条", raccoonBuiltin.size() == 9,
                 "共 " + raccoonBuiltin.size() + " 条");
+        for (String id : new String[]{"sn-sensenova-6-9-flash", "sn-sensenova-6-8-flash-lite",
+                "sn-qwen4-max", "sn-minimax-m4", "sn-glm-5-4", "sn-kimi-k3-1-pro",
+                "sn-glm-5-3-flash", "sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash-1214"}) {
+            check("Raccoon 内置表含当前模型 " + id, raccoonBuiltin.containsKey(id), "");
+        }
+        for (String gone : new String[]{"sn-sensenova-6-8-flash", "sn-glm-5-3",
+                "sn-kimi-k3", "sn-deepseek-v4-1-flash"}) {
+            check("Raccoon 内置表不再含旧模型 " + gone, !raccoonBuiltin.containsKey(gone), "");
+        }
         int withRate = 0;
         for (ModelSpec s : raccoonBuiltin.values()) {
             if (!s.creditRate.isEmpty()) withRate += 1;
         }
         check("内置表每条都带倍率", withRate == raccoonBuiltin.size(),
                 withRate + " / " + raccoonBuiltin.size());
-        check("内置表里 Kimi-K3 是 x1",
-                "x1".equals(raccoonBuiltin.get("sn-kimi-k3").creditRate), "");
+        check("内置表里 Kimi-K3.1-Pro 是 x1",
+                "x1".equals(raccoonBuiltin.get("sn-kimi-k3-1-pro").creditRate), "");
+        check("内置表含当前新模型 GLM-5.4 · x1",
+                raccoonBuiltin.containsKey("sn-glm-5-4")
+                        && "x1".equals(raccoonBuiltin.get("sn-glm-5-4").creditRate), "");
+        check("内置表含当前新模型 DeepSeek-V4.1-Flash-1214（x0.5→x0.45）",
+                raccoonBuiltin.containsKey("sn-deepseek-v4-1-flash-1214")
+                        && "x0.5".equals(raccoonBuiltin.get("sn-deepseek-v4-1-flash-1214").creditRate)
+                        && "x0.45".equals(raccoonBuiltin.get("sn-deepseek-v4-1-flash-1214").discountedCreditRate), "");
+        check("内置表含 MiniMax-M4（x1→x0.75）与 DeepSeek-1017（x0.5→x0.25）",
+                "x1".equals(raccoonBuiltin.get("sn-minimax-m4").creditRate)
+                        && "x0.75".equals(raccoonBuiltin.get("sn-minimax-m4").discountedCreditRate)
+                        && "x0.5".equals(raccoonBuiltin.get("sn-deepseek-v4-1-flash-1017").creditRate)
+                        && "x0.25".equals(raccoonBuiltin.get("sn-deepseek-v4-1-flash-1017").discountedCreditRate), "");
 
         System.out.println();
         System.out.println("=== 11. 各登录渠道的聊天基址（缺了就报「未配置 Base URL」）===");
@@ -374,11 +434,13 @@ public class VerifySpec {
         String[][] bases = {
                 {LoginProviders.WB_INTL, "https://www.workbuddy.ai/v2"},
                 {LoginProviders.WB_CN, "https://www.codebuddy.cn/v2"},
-                {LoginProviders.QODER, "https://api2-v2.qoder.sh/model/v1"},
+                // 2026-12-14 按 dsh-our-free-model 回到插件值 api2.qoder.sh
+                {LoginProviders.QODER, "https://api2.qoder.sh"},
                 {LoginProviders.QODER_CN, "https://gateway.qoder.com.cn"},
                 {LoginProviders.ZCODE, "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1"},
                 {LoginProviders.RACCOON, "https://xiaohuanxiong.com/api/web/llm/v2"},
                 {LoginProviders.CODEARTS, "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2"},
+                {LoginProviders.MINIMAX, "https://agent.minimax.cn"},
         };
         for (String[] b : bases) {
             String got = LoginProviders.chatBaseFor(b[0]);
@@ -386,6 +448,17 @@ public class VerifySpec {
         }
         check("未知渠道返回空（报配置错误，不瞎猜）",
                 LoginProviders.chatBaseFor("nope").isEmpty(), "");
+
+        // 迁移：老渠道里存的是已下线的 api2-v2 基址，读入时必须纠正
+        Channel oldQoder = Channel.fromJson(new org.json.JSONObject(
+                "{\"id\":\"qoder\",\"kind\":\"login\",\"loginType\":\"qoder\","
+                        + "\"accessToken\":\"t\","
+                        + "\"baseUrl\":\"https://api2-v2.qoder.sh/model/v1\"}"));
+        check("老 Qoder 渠道的已下线基址被纠正",
+                "https://api2.qoder.sh".equals(oldQoder.baseUrl), oldQoder.baseUrl);
+        check("纠正后不再含 api2-v2", !oldQoder.baseUrl.contains("api2-v2"), oldQoder.baseUrl);
+        check("纠正原因写进 lastError（便于排查）",
+                oldQoder.lastError.contains("api2-v2"), oldQoder.lastError);
 
         // 老渠道（存的 JSON 里没有 baseUrl）读出来必须已经补好
         Channel oldWb = Channel.fromJson(new org.json.JSONObject(

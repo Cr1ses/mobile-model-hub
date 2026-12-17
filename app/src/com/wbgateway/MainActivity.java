@@ -325,6 +325,14 @@ public class MainActivity extends Activity {
     private TextView guardModeDesc;
     /** 防护页的三段选择器（切档后要重绘选中态）。 */
     private final java.util.List<Button> guardModeButtons = new java.util.ArrayList<>();
+    /** 指纹卡的档案说明（切档后更新）。 */
+    private TextView fpDesc;
+    /** 指纹卡里「按渠道画像」的清单容器（每页重建）。 */
+    private LinearLayout fpChannelContainer;
+    /** 指纹卡的三段选择器。 */
+    private final java.util.List<Button> fpModeButtons = new java.util.ArrayList<>();
+    /** 单渠道指纹设置对话框（保存后要关掉它）。 */
+    private AlertDialog fpDialog;
 
     /**
      * 根布局：顶部品牌栏 + 中间可滚动内容 + 底部固定导航。
@@ -1200,6 +1208,7 @@ public class MainActivity extends Activity {
         wrap.addView(buildGuardSummaryCard());
         wrap.addView(buildGuardChannelsCard());
         wrap.addView(buildGuardEventsCard());
+        wrap.addView(buildFingerprintCard());
         wrap.addView(buildGuardHelpCard());
         return wrap;
     }
@@ -1401,10 +1410,286 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "已恢复全部渠道", Toast.LENGTH_SHORT).show();
     }
 
+    // -----------------------------------------------------------------------
+    // ⑥b 指纹伪装（见 Fingerprint）
+    // -----------------------------------------------------------------------
+
+    /**
+     * 指纹伪装卡：全局档位 + 每渠道画像一览 + 一致性诊断。
+     *
+     * <p>为什么把「诊断」放在这里而不是藏进日志：伪装的成败取决于**头之间是否
+     * 自洽**，而自洽是能用清单说清楚的。藏起来的话，用户只会看到「我开了伪装
+     * 但还是被拦」，然后去猜。
+     */
+    private View buildFingerprintCard() {
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.headerRow(this, Ui.ICON_LOCK, Ui.PURPLE, "指纹伪装",
+                "让每个渠道的请求像各自的官方客户端发出的", null));
+
+        fpDesc = Ui.caption(this, fpModeHint(Fingerprint.globalMode()));
+        fpDesc.setPadding(0, Ui.dp(this, 10), 0, 0);
+        card.addView(fpDesc);
+
+        // 三段式：关闭 / 均衡 / 严格
+        LinearLayout segmented = Ui.row(this);
+        segmented.setPadding(0, Ui.dp(this, 10), 0, 0);
+        fpModeButtons.clear();
+        fpModeButtons.add(buildFpModeButton(segmented, "关闭", Fingerprint.MODE_OFF));
+        fpModeButtons.add(buildFpModeButton(segmented, "均衡", Fingerprint.MODE_BALANCED));
+        fpModeButtons.add(buildFpModeButton(segmented, "严格", Fingerprint.MODE_STRICT));
+        updateFpModeButtons();
+        card.addView(segmented);
+
+        fpChannelContainer = Ui.column(this);
+        fpChannelContainer.setPadding(0, Ui.dp(this, 12), 0, 0);
+        card.addView(fpChannelContainer);
+
+        TextView note = Ui.micro(this, "只补不改：上游契约要求的头（Accept / X-Domain / "
+                + "cosy-* / X-Device-Mid …）一个字节都不动。稳定身份（安装号 / 会话号）"
+                + "随渠道落盘，跨重启不变 —— 每次换设备号正是 ZCode 3012 的触发条件。");
+        note.setPadding(0, Ui.dp(this, 10), 0, 0);
+        card.addView(note);
+        return card;
+    }
+
+    /** 单个指纹档位按钮（与防护页的档位按钮同款视觉）。 */
+    private Button buildFpModeButton(LinearLayout parent, String text, String mode) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setStateListAnimator(null);
+        b.setMinHeight(Ui.dp(this, 38));
+        b.setMinimumHeight(Ui.dp(this, 38));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setTag(mode);
+        b.setOnClickListener(v -> applyFpMode((String) v.getTag()));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        if (parent.getChildCount() > 0) lp.leftMargin = Ui.dp(this, 8);
+        b.setLayoutParams(lp);
+        parent.addView(b);
+        return b;
+    }
+
+    /** 应用全局指纹档位。 */
+    private void applyFpMode(String mode) {
+        config.setFpMode(mode);
+        updateFpModeButtons();
+        if (fpDesc != null) fpDesc.setText(fpModeHint(Fingerprint.globalMode()));
+        appendLog("[fingerprint] 指纹伪装已切换为「" + fpModeName(Fingerprint.globalMode()) + "」");
+        refreshFingerprint();
+        Toast.makeText(this, "指纹伪装：" + fpModeName(Fingerprint.globalMode()),
+                Toast.LENGTH_SHORT).show();
+    }
+
+    /** 刷新三段选择器的选中态。 */
+    private void updateFpModeButtons() {
+        String mode = Fingerprint.globalMode();
+        for (Button b : fpModeButtons) {
+            String m = (String) b.getTag();
+            boolean on = m.equals(mode);
+            int color = Fingerprint.MODE_OFF.equals(m) ? Ui.MUTED
+                    : (Fingerprint.MODE_STRICT.equals(m) ? Ui.YELLOW : Ui.PURPLE);
+            b.setTextColor(on ? color : Ui.DIM);
+            b.setTypeface(Typeface.create("sans-serif-medium",
+                    on ? Typeface.BOLD : Typeface.NORMAL));
+            b.setBackground(on
+                    ? Ui.roundRectGrad(Ui.alpha(color, 0x2E), Ui.alpha(color, 0x12),
+                            Ui.dp(this, 12), Ui.alpha(color, 0x80), Ui.dp(this, 1))
+                    : Ui.roundRect(0x00000000, Ui.dp(this, 12), Ui.BORDER, Ui.dp(this, 1)));
+        }
+    }
+
+    /** 档位名（界面用）。 */
+    private static String fpModeName(String mode) {
+        if (Fingerprint.MODE_OFF.equals(mode)) return "关闭";
+        if (Fingerprint.MODE_STRICT.equals(mode)) return "严格";
+        return "均衡";
+    }
+
+    /** 档位的一句话解释。 */
+    private static String fpModeHint(String mode) {
+        if (Fingerprint.MODE_OFF.equals(mode)) {
+            return "关闭：请求头保持原样（仍会给出一致性诊断，方便对照）";
+        }
+        if (Fingerprint.MODE_STRICT.equals(mode)) {
+            return "严格：在均衡之上再补会话级请求 ID 与各画像的可选头 —— 最像，但多几个头";
+        }
+        return "均衡（推荐）：补每个渠道画像里「本来就有、我们漏了」的头，既有值一律不动";
+    }
+
+    /** 刷新指纹卡里的每渠道画像与一致性诊断。 */
+    private void refreshFingerprint() {
+        if (fpChannelContainer == null) return;
+        fpChannelContainer.removeAllViews();
+        java.util.List<Channel> list = config.channels();
+        if (list.isEmpty()) {
+            fpChannelContainer.addView(Ui.caption(this, "还没有渠道 —— 添加一个之后这里会逐条列出"
+                    + "它声称的客户端身份。"));
+            return;
+        }
+        for (int i = 0; i < list.size(); i += 1) {
+            if (i > 0) {
+                View line = new View(this);
+                line.setBackgroundColor(Ui.BORDER);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
+                lp.topMargin = Ui.dp(this, 8);
+                lp.bottomMargin = Ui.dp(this, 8);
+                fpChannelContainer.addView(line, lp);
+            }
+            fpChannelContainer.addView(buildFingerprintRow(list.get(i)));
+        }
+    }
+
+    /** 一行指纹画像：渠道名 + 画像摘要 + 一致性状态（点一行改单渠道档位）。 */
+    private View buildFingerprintRow(Channel c) {
+        LinearLayout box = Ui.column(this);
+        box.setPadding(0, 0, 0, 0);
+
+        LinearLayout head = Ui.row(this);
+        TextView name = Ui.body(this, c.displayTitle());
+        name.setLayoutParams(Ui.weight1());
+        head.addView(name);
+        // 单渠道档位胶囊（空 = 跟随全局）
+        String level = c.fpMode == null ? "" : c.fpMode.trim();
+        String pillText = level.isEmpty() ? "跟随全局" : fpModeName(level);
+        head.addView(Ui.pill(this, pillText,
+                level.isEmpty() ? Ui.MUTED : (Fingerprint.MODE_OFF.equals(level) ? Ui.MUTED
+                        : (Fingerprint.MODE_STRICT.equals(level) ? Ui.YELLOW : Ui.PURPLE))));
+        box.addView(head);
+
+        Fingerprint.Profile p = Fingerprint.profileOf(c);
+        TextView profile = Ui.mono(this, p.summary());
+        profile.setPadding(0, Ui.dp(this, 4), 0, 0);
+        box.addView(profile);
+
+        // 一致性诊断：把「拟发出去的头」过一遍 lint。
+        // 这里刻意显示**分类结果**而不是一堆原始头：用户要的是「有没有不一致」。
+        java.util.Map<String, String> outgoing = new java.util.LinkedHashMap<>();
+        String ua = p.ua == null ? "" : p.ua;
+        if (!ua.isEmpty()) outgoing.put("User-Agent", ua);
+        for (java.util.Map.Entry<String, String> e : p.add.entrySet()) {
+            outgoing.put(e.getKey(), e.getValue());
+        }
+        if (LoginProviders.RACCOON.equals(c.loginType)) {
+            // Raccoon 聊天路径只发 X-Client-Platform（按 dsh-our-free-model 的
+            // raccoon-adapter 规格）；X-Client-Version / X-Client-Device-ID 只有
+            // 积分、账号信息那些接口才带，**聊天不带**。
+            // 诊断必须按**真实会发出去的头**判，否则界面上的「自洽」与实际
+            // 请求脱节 —— 那样的诊断没有意义。
+            outgoing.put("X-Client-Platform", LoginProviders.RACCOON_CLIENT_PLATFORM);
+        }
+        java.util.List<Fingerprint.Issue> issues = Fingerprint.lint(p, outgoing);
+        if (issues.isEmpty()) {
+            TextView ok = Ui.micro(this, "✓ 头之间自洽");
+            ok.setTextColor(Ui.GREEN);
+            ok.setPadding(0, Ui.dp(this, 4), 0, 0);
+            box.addView(ok);
+        } else {
+            for (Fingerprint.Issue issue : issues) {
+                TextView v = Ui.micro(this, (issue.fatal ? "⚠ " : "· ") + issue.detail);
+                v.setTextColor(issue.fatal ? Ui.YELLOW : Ui.MUTED);
+                v.setPadding(0, Ui.dp(this, 4), 0, 0);
+                box.addView(v);
+            }
+        }
+        // 已评估的取舍（例如 ZCode 如实上报 android）用中性色说明，不算缺陷
+        for (String noted : p.lintNoted) {
+            TextView v = Ui.micro(this, "· 已知取舍：" + noted);
+            v.setTextColor(Ui.DIM);
+            v.setPadding(0, Ui.dp(this, 4), 0, 0);
+            box.addView(v);
+        }
+
+        Ui.clickableRow(this, box, 10);
+        box.setOnClickListener(v -> showFingerprintDialog(c));
+        return box;
+    }
+
+    /** 单渠道指纹设置对话框（只改档位；画像本身是按渠道类型算出来的）。 */
+    private void showFingerprintDialog(Channel channel) {
+        LinearLayout box = Ui.column(this);
+        int pad = Ui.dp(this, 16);
+        box.setPadding(pad, Ui.dp(this, 8), pad, pad);
+        box.addView(Ui.strong(this, channel.displayTitle()));
+
+        Fingerprint.Profile p = Fingerprint.profileOf(channel);
+        TextView profile = Ui.mono(this, p.summary());
+        profile.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
+        box.addView(profile);
+
+        box.addView(Ui.micro(this, "该渠道档位"));
+        LinearLayout modes = Ui.row(this);
+        modes.setPadding(0, Ui.dp(this, 6), 0, 0);
+        String[] labels = {"跟随全局", "关闭", "均衡", "严格"};
+        String[] values = {Fingerprint.LEVEL_INHERIT, Fingerprint.MODE_OFF,
+                Fingerprint.MODE_BALANCED, Fingerprint.MODE_STRICT};
+        for (int i = 0; i < labels.length; i += 1) {
+            Button b = new Button(this);
+            b.setText(labels[i]);
+            b.setAllCaps(false);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            b.setStateListAnimator(null);
+            b.setMinHeight(Ui.dp(this, 36));
+            b.setMinimumHeight(Ui.dp(this, 36));
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
+            String cur = channel.fpMode == null ? "" : channel.fpMode.trim();
+            boolean on = values[i].equals(cur) || (i == 0 && cur.isEmpty());
+            b.setTextColor(on ? Ui.PURPLE : Ui.MUTED);
+            b.setBackground(on
+                    ? Ui.roundRect(Ui.alpha(Ui.PURPLE, 0x22), Ui.dp(this, 9), Ui.PURPLE, Ui.dp(this, 1))
+                    : Ui.roundRect(0x00000000, Ui.dp(this, 9), Ui.BORDER, Ui.dp(this, 1)));
+            final String value = values[i];
+            b.setOnClickListener(v -> {
+                Channel fresh = config.findChannel(channel.id);
+                if (fresh == null) return;
+                fresh.fpMode = value;
+                config.upsertChannel(fresh);
+                appendLog("[fingerprint:" + channel.id + "] 档位="
+                        + (value.isEmpty() ? "跟随全局" : fpModeName(value)));
+                dismissQuietly(fpDialog);
+                refreshFingerprint();
+                Toast.makeText(this, "已保存该渠道的指纹设置", Toast.LENGTH_SHORT).show();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = Ui.dp(this, 6);
+            b.setLayoutParams(lp);
+            modes.addView(b);
+        }
+        box.addView(modes);
+
+        TextView note = Ui.caption(this, "画像由渠道类型决定（WorkBuddy 是 Electron 桌面 CLI、"
+                + "Qoder/MiniMax 是 Go CLI、ZCode/Raccoon 是手机端、CodeArts 是 Web IDE、"
+                + "自填 Key 是产品自有标识）。这里只调松紧，不改画像。");
+        note.setPadding(0, Ui.dp(this, 12), 0, 0);
+        box.addView(note);
+
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .create();
+        fpDialog = dialog;
+        dialog.show();
+    }
+
     /** 刷新防护页的三块动态内容。 */
     private void refreshGuard() {
         RiskGuard guard = RiskGuard.sharedOrNull();
-        if (guard == null) return;
+        if (guard == null) {
+            // 指纹卡不依赖反封号引擎（它读的是渠道自身的画像），
+            // 所以这条早退路径也必须刷一次 —— 否则 guard 还没建好时整页是空的。
+            refreshFingerprint();
+            return;
+        }
         RiskGuard.Config cfg = guard.config();
 
         if (guardModeDesc != null) guardModeDesc.setText(guardModeHint(cfg.mode));
@@ -1456,6 +1741,9 @@ public class MainActivity extends Activity {
                 }
             }
         }
+
+        // 指纹卡（与风控无关，但同属「防护」页，且渠道改了就跟着变）
+        refreshFingerprint();
     }
 
     /** 一行渠道防护状态。 */
@@ -2434,6 +2722,7 @@ public class MainActivity extends Activity {
         if (LoginProviders.RACCOON.equals(loginType)) return "手机号 + 短信验证码，App 内登录";
         if (LoginProviders.ZCODE.equals(loginType)) return "App 内页面登录，自动截获回调";
         if (LoginProviders.CODEARTS.equals(loginType)) return "华为账号登录，自动续期临时凭据";
+        if (LoginProviders.MINIMAX.equals(loginType)) return "设备码授权：显示 8 位码，去浏览器输入即完成";
         if (ChannelLogin.supportsDirectLogin(loginType)) return "打开登录页，完成后自动识别";
         return "粘贴 token";
     }
@@ -2447,6 +2736,7 @@ public class MainActivity extends Activity {
         if (LoginProviders.ZCODE.equals(loginType)) return "ZC";
         if (LoginProviders.RACCOON.equals(loginType)) return "R";
         if (LoginProviders.CODEARTS.equals(loginType)) return "HW";
+        if (LoginProviders.MINIMAX.equals(loginType)) return "MM";
         return "?";
     }
 
@@ -2459,6 +2749,7 @@ public class MainActivity extends Activity {
         if (LoginProviders.ZCODE.equals(loginType)) return Ui.CYAN;
         if (LoginProviders.RACCOON.equals(loginType)) return Ui.YELLOW;
         if (LoginProviders.CODEARTS.equals(loginType)) return Ui.GREEN;
+        if (LoginProviders.MINIMAX.equals(loginType)) return Ui.YELLOW;
         return Ui.MUTED;
     }
 
@@ -2962,6 +3253,7 @@ public class MainActivity extends Activity {
         if (LoginProviders.ZCODE.equals(loginType)) return "ZCode";
         if (LoginProviders.RACCOON.equals(loginType)) return "Raccoon";
         if (LoginProviders.CODEARTS.equals(loginType)) return "CodeArts";
+        if (LoginProviders.MINIMAX.equals(loginType)) return "MiniMax Code";
         return loginType;
     }
 
@@ -4079,9 +4371,42 @@ public class MainActivity extends Activity {
                 box.addView(Ui.caption(this, "二维码生成失败：" + e.getMessage()));
             }
             box.addView(qrView);
+        } else if ("device".equals(mode)) {
+            // 设备码：把 user_code 大字显示出来，用户照着输进浏览器即可。
+            // 这条流程**没有回调**，所以界面不能只给一个「打开登录页」——
+            // 用户切回 App 时既不知道该输什么、也不知道是否已完成。
+            box.addView(Ui.body(this, "1. 点「打开授权页」\n"
+                    + "2. 把下面这串码输入进去并确认\n"
+                    + "3. 回到本页，会自动变成已登录"));
+
+            TextView codeView = Ui.mono(this, session.qrCode == null ? "" : session.qrCode);
+            codeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+            codeView.setGravity(android.view.Gravity.CENTER);
+            codeView.setTextColor(Ui.CYAN);
+            codeView.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+            box.addView(codeView);
+
+            Button openPage = Ui.button(this, "打开授权页", Ui.BLUE);
+            openPage.setOnClickListener(new OpenUrlClickListener(this, session.loginUrl));
+            LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            openLp.topMargin = Ui.dp(this, 4);
+            box.addView(openPage, openLp);
+
+            LinearLayout linkRow = Ui.row(this);
+            linkRow.setPadding(0, Ui.dp(this, 6), 0, 0);
+            TextView hostView = Ui.caption(this, "授权页：" + LoginPage.hostOf(loginType));
+            hostView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            hostView.setLayoutParams(Ui.weight1());
+            linkRow.addView(hostView);
+            Button copyCode = Ui.linkButton(this, "复制码", Ui.MUTED);
+            copyCode.setOnClickListener(new CopyClickListener(this, new FixedValue(session.qrCode)));
+            linkRow.addView(copyCode);
+            Button copyLink = Ui.linkButton(this, "复制链接", Ui.MUTED);
+            copyLink.setOnClickListener(new CopyClickListener(this, new FixedValue(session.loginUrl)));
+            linkRow.addView(copyLink);
+            box.addView(linkRow);
         } else {
-            box.addView(Ui.body(this, "1. 点「打开登录页」在浏览器里完成登录\n"
-                    + "2. 回到本页，会自动变成已登录"));
 
             // 主按钮：打开本次会话的授权页（带 state），登录完成轮询自动收尾
             Button openPage = Ui.button(this, "打开登录页", Ui.BLUE);

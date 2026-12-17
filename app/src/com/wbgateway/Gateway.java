@@ -886,8 +886,14 @@ public class Gateway {
             writeGuardError(out, decision);
             return;
         }
+        // 请求体的字符串形式**用到才序列化**（payload 传 null）。
+        //
+        // 原来这里无条件 `body.toString()`，而四条协议转换链路（ZCode / MiniMax /
+        // Qoder / CodeArts）拿到字符串后第一件事又是 `new JSONObject(payload)`：
+        // 等于「刚序列化完就整段重新解析」，messages 里常挂着整段上下文，
+        // 这一串对 ZCode / MiniMax 是纯浪费（它们只读对象、发出去的是另一种形状）。
         try {
-            proxyChat(channel, body.toString(), body, wantStream, out, trace);
+            proxyChat(channel, null, body, wantStream, out, trace);
         } finally {
             guard.exit(channel);
         }
@@ -902,9 +908,11 @@ public class Gateway {
     /**
      * 带 trace 的版本（trace 只用于日志关联，不参与协议）。
      *
-     * @param reqBody 已经解析好的请求体（可为 null：调用方没解析过时由本方法解析）。
+     * @param reqBody 已经解析好的请求体（可为 null：调用方没解析过时由各链路自己解析）。
      *                传进来是为了**避免同一份 messages 被反复全量解析** ——
      *                `handleChat` 已经解析过一次，整形与派生会话键都能复用同一个对象。
+     * @param payload 请求体的字符串形式；**可以为 null**（用到才由 {@code reqBody} 序列化）。
+     *                只有「最终要把原文发出去」的链路才会需要它。
      */
     private void proxyChat(Channel channel, String payload, JSONObject reqBody,
                            boolean wantStream, OutputStream out,
@@ -915,7 +923,7 @@ public class Gateway {
 
         // 华为 CodeArts 走华为云 SDK-HMAC-SHA256 签名，没有 Bearer 令牌
         if (LoginProviders.CODEARTS.equals(channel.loginType)) {
-            proxyChatCodeArts(channel, payload, wantStream, out);
+            proxyChatCodeArts(channel, payload, reqBody, wantStream, out);
             return;
         }
 
@@ -923,7 +931,7 @@ public class Gateway {
         // 请求体要 cosyEncode、Authorization 要 COSY 签名、还要一组 cosy-* 头。
         // 响应虽是明文 OpenAI SSE，但**请求**必须签名，故单独走一条路径。
         if (LoginProviders.isQoderFamily(channel.loginType)) {
-            proxyChatQoder(channel, payload, wantStream, out);
+            proxyChatQoder(channel, payload, reqBody, wantStream, out);
             return;
         }
 
@@ -931,7 +939,14 @@ public class Gateway {
         // 客户端只认 /api/v1/zcode-plan/anthropic/v1/messages（其余路径 404），
         // 请求/响应都要做一层转换，否则调用必失败。
         if (LoginProviders.ZCODE.equals(channel.loginType)) {
-            proxyChatZcode(channel, payload, wantStream, out);
+            proxyChatZcode(channel, payload, reqBody, wantStream, out);
+            return;
+        }
+
+        // MiniMax 上游同样是 **Anthropic Messages 风格**（`/mavis/api/v1/llm/v1/messages`），
+        // 但帧类型判定与 ZCode 不同（以 data.type 为准），所以走自己的转换层。
+        if (LoginProviders.MINIMAX.equals(channel.loginType)) {
+            proxyChatMinimax(channel, payload, reqBody, wantStream, out);
             return;
         }
 
@@ -982,16 +997,25 @@ public class Gateway {
             // `11101 Non-stream chat request is currently not supported`。
             // 所以它永远要 SSE，非流式的聚合在下面自己做。
             LoginProviders.Spec cap = LoginProviders.specOf(channel.loginType);
-            boolean streamOnly = cap != null && cap.streamOnly;
+            // Raccoon 的官方聊天走 SSE（插件 buildBody 恒 stream:true、
+            // headers.Accept 恒 text/event-stream）—— 也要强制流式，
+            // 非流式客户端由本地聚合处理。WorkBuddy 的 streamOnly 开关保持不动。
+            boolean streamOnly = (cap != null && cap.streamOnly)
+                    || LoginProviders.RACCOON.equals(channel.loginType);
             conn.setRequestProperty("Accept",
                     (wantStream || streamOnly) ? "text/event-stream" : "application/json");
             if (login) {
-                // WorkBuddy 网关靠这几个头把请求认成「官方插件」的调用
+                // 只有 WorkBuddy 系走 WorkBuddy 契约头。Raccoon / Qoder 官方
+                // 客户端不会发 X-Domain / X-Product / X-Product-Code，
+                // 之前对所有登录渠道无条件发，等于「聊天像 Raccoon、
+                // 头却像 WorkBuddy」—— 唯一 UA 必须与整套头自洽。
                 LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
                 if (spec != null) {
-                    conn.setRequestProperty("X-Domain", channel.domain.isEmpty() ? spec.apiDomain : channel.domain);
-                    conn.setRequestProperty("X-Product-Code", spec.productCode);
-                    conn.setRequestProperty("X-Product", spec.productCode);
+                    if (isWorkbuddyFamily(channel.loginType)) {
+                        conn.setRequestProperty("X-Domain", channel.domain.isEmpty() ? spec.apiDomain : channel.domain);
+                        conn.setRequestProperty("X-Product-Code", spec.productCode);
+                        conn.setRequestProperty("X-Product", spec.productCode);
+                    }
                     conn.setRequestProperty("User-Agent", spec.userAgent);
                 }
                 // WorkBuddy 两区域的 chat 网关会校验「会话三元组」。
@@ -1037,35 +1061,65 @@ public class Gateway {
                 // 一个都不发时上游看到的是「这个客户端不知道有这件事」，
                 // 而官方客户端永远明确表态。这类「少一个头」不会立刻报错，
                 // 只会让整条请求的客户端画像显得可疑（反封号视角下的模式差异）。
-                if (!isWorkbuddyFamily(channel.loginType)) {
+                // 身份三态头只有 WorkBuddy 系使用；其他登录渠道（Raccoon 等）
+                // 的官方客户端从不发 X-User-Id / X-No-* —— 这些头保留在
+                // isWorkbuddyFamily 分支之外会制造跨渠道破绽。
+                if (isWorkbuddyFamily(channel.loginType)) {
                     if (channel.uid.isEmpty()) conn.setRequestProperty("X-No-User-Id", "1");
                     else conn.setRequestProperty("X-User-Id", channel.uid);
                 }
-                if (!channel.enterpriseId.isEmpty()) {
-                    conn.setRequestProperty("X-Enterprise-Id", channel.enterpriseId);
-                    conn.setRequestProperty("X-Tenant-Id", channel.enterpriseId);
-                } else if (!isWorkbuddyFamily(channel.loginType)) {
-                    conn.setRequestProperty("X-No-Enterprise-Id", "1");
-                }
-                if (channel.domain.isEmpty()) {
-                    if (!isWorkbuddyFamily(channel.loginType)) {
-                        conn.setRequestProperty("X-No-Department-Info", "1");
+                if (isWorkbuddyFamily(channel.loginType)) {
+                    if (!channel.enterpriseId.isEmpty()) {
+                        conn.setRequestProperty("X-Enterprise-Id", channel.enterpriseId);
+                        conn.setRequestProperty("X-Tenant-Id", channel.enterpriseId);
+                    } else {
+                        conn.setRequestProperty("X-No-Enterprise-Id", "1");
                     }
-                } else if (isWorkbuddyFamily(channel.loginType)) {
+                }
+                if (isWorkbuddyFamily(channel.loginType)) {
+                    if (channel.domain.isEmpty()) {
+                        conn.setRequestProperty("X-No-Department-Info", "1");
+                    } else {
                     // WorkBuddy 的 X-Domain 已在上面按 spec.apiDomain 发过；这里只补
                     // 「有真实部门域名」的情形（上面那处是兜底域名，语义不同）。
                     String real = channel.domain.trim();
                     if (!real.isEmpty() && !real.equals(channel.loginType)) {
                         conn.setRequestProperty("X-Domain", real);
                     }
+                    }
                 }
-                // Raccoon 用 X-Org-Code 区分个人 / 企业空间（个人账号是空串也照发）
+                // Raccoon 用 X-Org-Code 区分个人 / 企业空间（个人账号是空串也照发）。
+                //
+                // ⚠ 这一组头按 **dsh-our-free-model 的 channel-pack**
+                //   （`raccoon-adapter.ts` 的 `headers()`）**逐项照抄**，不多不少：
+                //   `Accept: text/event-stream` / `Content-Type` / `Authorization` /
+                //   `X-Org-Code` / `X-Raccoon-Language` / **只有 `X-Client-Platform`**。
+                //
+                //   - `X-Client-Platform` 原来是 `android`，而同一请求的 UA 是
+                //     `Raccoon Work/1.0.35 (Windows)` —— **一条请求声称两个平台**，
+                //     这是最容易被单独拎出来的矛盾。插件官方值是
+                //     `desktop-windows`，已跟着改。
+                //   - `X-Client-Version` / `X-Client-Device-ID` **刻意不发**：
+                //     插件只在 `raccoonHeaders()`（目录 / 积分 / 账号信息那些接口）
+                //     里带它们，聊天这条链路的 `headers()` 里没有。多发两个
+                //     「官方聊天时不会出现的头」，比缺版本更容易被区分出来。
                 if (LoginProviders.RACCOON.equals(channel.loginType)) {
                     conn.setRequestProperty("X-Org-Code", channel.officeIdentity);
                     conn.setRequestProperty("X-Raccoon-Language", "zh");
-                    conn.setRequestProperty("X-Client-Platform", "android");
+                    conn.setRequestProperty("X-Client-Platform", LoginProviders.RACCOON_CLIENT_PLATFORM);
                 }
             }
+
+            // 指纹伪装：按该渠道的画像补齐「本来就有、我们漏了」的头。
+            //
+            // ⚠ 必须放在上面所有既有头**之后**：Fingerprint.apply 只补不改
+            //   （已有非空值一律跳过），所以放前面放后面结果一样 —— 但放后面
+            //   能让「既有契约优先」这件事在阅读顺序上也成立，避免以后有人
+            //   为了让某个头生效去动 Fill 出来的值。
+            //
+            // 代理型渠道（自填 Key）也走这里：它只补 Accept-Language 与
+            // 一个产品名 UA —— 裸的 `Java/25.x` 是「脚本客户端」最典型的特征。
+            Fingerprint.apply(conn, channel);
 
             // WorkBuddy 要求 messages 的**第一条必须是 system 角色**。
             //
@@ -1176,22 +1230,14 @@ public class Gateway {
             //   客户端看到 200 + 空回答，比报错更难查。
             byte[] head = new byte[0];
             {
-                java.io.ByteArrayOutputStream peek = new java.io.ByteArrayOutputStream();
-                byte[] tmp = new byte[1024];
                 // 读到一个**完整事件**为止（`\n\n` 结尾）：SSE 是分块到达的，
                 // 只读一次很可能只拿到 `event: error` 这一行，data 还没到 ——
                 // 那样会「识别到错误却抽不出原因」。
                 //
-                // 循环上限就是 8192 字节（每次最多读 1024，即最多 8 轮），
-                // 不需要额外的轮次计数。
-                while (peek.size() < 8192) {
-                    int got = is.read(tmp);
-                    if (got < 0) break;
-                    if (got == 0) continue;
-                    peek.write(tmp, 0, got);
-                    if (containsEventBoundary(peek.toByteArray())) break;
-                }
-                head = peek.toByteArray();
+                // 直接读进一块定长缓冲：旧写法每读 1 KiB 就 `toByteArray()`
+                // 整段拷贝一次再扫（非流式响应头 8 KiB 要拷 ~36 KB）。
+                // 读取粒度（≤1 KiB）与停止条件都保持不变，所以窥探范围不变。
+                head = peekHead(is);
                 String headText = new String(head, StandardCharsets.UTF_8);
                 if (UpstreamError.isSseErrorEvent(headText)) {
                     String friendly = UpstreamError.describeSseError(headText);
@@ -1411,10 +1457,43 @@ public class Gateway {
      * 这里是纯字节比较，单次成本可以忽略。
      */
     private static boolean containsEventBoundary(byte[] buf) {
-        for (int i = 1; i < buf.length; i += 1) {
+        return containsEventBoundary(buf, 0, buf.length);
+    }
+
+    /** 同上，但只扫 {@code buf[from..to)}（配合「只看新读到的那一段」）。 */
+    private static boolean containsEventBoundary(byte[] buf, int from, int to) {
+        for (int i = Math.max(1, from); i < to; i += 1) {
             if (buf[i] == '\n' && buf[i - 1] == '\n') return true;
         }
         return false;
+    }
+
+    /** 窥探上限：8 KiB（每次最多读 1 KiB，即最多 8 轮）。 */
+    private static final int PEEK_LIMIT = 8192;
+
+    /**
+     * 窥探上游响应的开头：读到「一个完整事件」（`\n\n`）、EOF 或 8 KiB 为止。
+     *
+     * <p>读进一块定长缓冲、只扫新读到的那一段，不再每轮整段拷贝。
+     *
+     * @return 实际读到的字节（长度可能为 0）
+     */
+    private static byte[] peekHead(InputStream is) throws IOException {
+        byte[] buf = new byte[PEEK_LIMIT];
+        int size = 0;
+        while (size < PEEK_LIMIT) {
+            int got = is.read(buf, size, Math.min(1024, PEEK_LIMIT - size));
+            if (got < 0) break;
+            if (got == 0) continue;
+            // 换行可能落在上一块的最后一个字节上，所以回看一个字节
+            boolean boundary = containsEventBoundary(buf, size - 1, size + got);
+            size += got;
+            if (boundary) break;
+        }
+        if (size == PEEK_LIMIT) return buf;
+        byte[] out = new byte[size];
+        System.arraycopy(buf, 0, out, 0, size);
+        return out;
     }
 
     /** 把「已经窥探到的 head」和剩余流收全（非流式路径用）。 */
@@ -1551,8 +1630,8 @@ public class Gateway {
      * <p>所以这里做双向转换（流式也转）：客户端仍然只说 OpenAI，
      * 网关负责两头翻译。**不能只改 URL 了事** —— 那是最容易踩的坑。
      */
-    private void proxyChatZcode(Channel channel, String payload, boolean wantStream,
-                                OutputStream out) throws IOException {
+    private void proxyChatZcode(Channel channel, String payload, JSONObject reqBody,
+                                boolean wantStream, OutputStream out) throws IOException {
         String base = chatBase(channel);
         if (base.isEmpty()) {
             channel.lastError = "ZCode 渠道未配置 Base URL";
@@ -1565,10 +1644,9 @@ public class Gateway {
         String body;
         String model;
         try {
-            // ⚠ 同一份 payload 只解析一次：原来这里 `new JSONObject(payload)` 调了两次
-            //   （一次给 toAnthropicRequest、一次只是为了取 model），messages 里
-            //   常挂着整段上下文，这次重复解析是首字节延迟里白给的一块。
-            org.json.JSONObject req = new org.json.JSONObject(payload);
+            // 复用 handleChat 解析好的对象：旧写法是 handleChat 先 toString()、
+            // 这里再 new JSONObject(payload)，等于刚序列化完就整段重新解析。
+            org.json.JSONObject req = requestBodyOf(payload, reqBody);
             body = ZcodeBridge.toAnthropicRequest(req);
             model = req.optString("model", "");
         } catch (Exception e) {
@@ -1609,6 +1687,8 @@ public class Gateway {
             for (String[] h : ZcodeIdentity.headersFor(channel)) {
                 if (h != null && h.length >= 2) conn.setRequestProperty(h[0], h[1]);
             }
+            // 指纹伪装：ZCode 画像只补 Accept-Language（身份套装已在上面发全）。
+            Fingerprint.apply(conn, channel);
 
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(bytes.length);
@@ -1761,6 +1841,262 @@ public class Gateway {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * MiniMax Code 的转发：**OpenAI ⇄ Mavis Messages 协议转换**。
+     *
+     * <h3>为什么不能只改 URL</h3>
+     *
+     * 上游是 `POST https://agent.minimax.cn/mavis/api/v1/llm/v1/messages`，
+     * 请求体是 Anthropic Messages 形状（`system` 在顶层、`content` 是块数组、
+     * `tools` 用 `input_schema`），响应是 `content_block_delta` 事件流。
+     * 与 OpenAI 的 `choices[].delta.content` 完全不是一回事。
+     *
+     * <p>转换细节全在 {@link MinimaxBridge}；这里只负责传输、错误映射与
+     * 「零内容不能回 200」这条防线。
+     */
+    private void proxyChatMinimax(Channel channel, String payload, JSONObject reqBody,
+                                  boolean wantStream, OutputStream out) throws IOException {
+        String base = MinimaxBridge.CHAT_BASE;
+        String url = base + MinimaxBridge.INFER_PATH;
+
+        String body;
+        String model;
+        try {
+            // 复用 handleChat 解析好的对象（同 ZCode：不再「序列化 → 立刻重新解析」）
+            org.json.JSONObject req = requestBodyOf(payload, reqBody);
+            model = req.optString("model", "");
+            body = MinimaxBridge.toMavisRequest(req, channel.modelSpecs.get(model));
+        } catch (Exception e) {
+            writeError(out, 400, "invalid_request_error", "请求体无法转换：" + e.getMessage());
+            return;
+        }
+        if (model.isEmpty()) {
+            writeError(out, 400, "invalid_request_error", "请求缺少 model 字段");
+            return;
+        }
+
+        String token = channel.accessToken;
+        if (token == null || token.isEmpty()) {
+            channel.lastError = "MiniMax 缺少 OAuth 令牌";
+            writeError(out, 401, "invalid_request_error", "MiniMax 缺少凭据，请重新登录");
+            return;
+        }
+
+        HttpURLConnection conn = null;
+        // 流式转发是否已经写出响应头（决定异常时回错误码还是补错误帧）
+        StreamState mmStream = new StreamState();
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("User-Agent", MinimaxBridge.USER_AGENT);
+            // 指纹伪装：MiniMax 是 Go 客户端画像 —— 什么都不该补。
+            // 仍然调一次（而不是省略）是为了让「这条链路也接入了」在代码上可见：
+            // 若将来给 go-cli 族加了什么头，这里会自动跟着变，不会漏掉这条路径。
+            Fingerprint.apply(conn, channel);
+
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+
+            int status = conn.getResponseCode();
+            String retryAfter = conn.getHeaderField("Retry-After");
+            if (status < 200 || status >= 300) {
+                InputStream es = conn.getErrorStream();
+                String msg = es == null ? "" : new String(readAll(es), StandardCharsets.UTF_8);
+                channel.lastError = "HTTP " + status + "：" + truncate(msg, 300);
+                log("[proxy:" + channel.id + "] MiniMax 上游失败 HTTP " + status);
+                markUpstream(channel, status, msg, retryAfter);
+                boolean auth = MinimaxBridge.isAuthError(status, msg);
+                String friendly = MinimaxBridge.describeError(status, msg);
+                // 凭据问题回 401、限流回 429、其余按上游码（5xx 归一成 502）
+                int outStatus = auth ? 401 : (status == 429 ? 429 : (status >= 500 ? 502 : status));
+                if (status == 429 && (retryAfter == null || retryAfter.isEmpty())) {
+                    retryAfter = guardRetryAfter(channel);
+                }
+                noteTraffic(channel, model, msg, false);
+                writeErrorWithRetry(out, outStatus,
+                        auth ? "authentication_error" : (status == 429 ? "rate_limit_error" : "upstream_error"),
+                        friendly, retryAfter);
+                return;
+            }
+
+            channel.lastError = "";
+            if (wantStream) {
+                // ⚠ 空响应必须在**写响应头之前**判出来：一旦发了 200，
+                //   再补 error 帧多数客户端不会当失败处理（会显示成「空回答」）。
+                String emptyReason = relayMinimaxStream(conn.getInputStream(), out, model, mmStream);
+                if (emptyReason != null) {
+                    channel.lastError = emptyReason;
+                    noteTraffic(channel, model, emptyReason, false);
+                    if (!mmStream.headersSent) {
+                        writeError(out, 502, "upstream_error", emptyReason);
+                    } else {
+                        writeStreamAbort(out, true, true, emptyReason);
+                    }
+                } else {
+                    markSuccess(channel);
+                }
+                return;
+            }
+
+            // 非流式：上游忽略 stream=false 直接给 SSE 时，用同一条翻译链聚合
+            String respType = conn.getContentType();
+            String responseBody = new String(readAll(conn.getInputStream()), StandardCharsets.UTF_8);
+            if (isSseContentType(respType)) {
+                String converted = aggregateMinimaxStream(responseBody, model);
+                if (converted == null) {
+                    String why = "MiniMax 上游忽略了 stream=false（返回 SSE 且没有任何内容），请改用 stream=true 重试";
+                    channel.lastError = why;
+                    noteTraffic(channel, model, responseBody, false);
+                    writeError(out, 502, "upstream_error", why);
+                    return;
+                }
+                markSuccess(channel);
+                writeRaw(out, 200, "application/json; charset=utf-8",
+                        converted.getBytes(StandardCharsets.UTF_8), true);
+                return;
+            }
+            org.json.JSONObject mavis;
+            try {
+                mavis = new org.json.JSONObject(responseBody);
+            } catch (Exception e) {
+                channel.lastError = "上游响应不是 JSON（Content-Type=" + respType + "）";
+                writeError(out, 502, "upstream_error",
+                        "MiniMax 上游响应无法解析：" + truncate(responseBody, 200));
+                return;
+            }
+            // HTTP 200 + 空 content 是「无准入」的标准形态：
+            // 直接转成 chat.completion 会让客户端拿到「成功 + 空回复」。
+            org.json.JSONObject built = MinimaxBridge.toOpenAiCompletion(mavis, model);
+            if (built == null) {
+                String why = "MiniMax 上游返回了空响应（没有任何内容块）—— "
+                        + "常见原因是该模型当前不可用或额度不足；可在渠道页刷新模型后换一个模型再试";
+                channel.lastError = why;
+                noteTraffic(channel, model, responseBody, false);
+                writeError(out, 502, "upstream_error", why);
+                return;
+            }
+            noteTraffic(channel, model, responseBody, true);
+            markSuccess(channel);
+            writeRaw(out, 200, "application/json; charset=utf-8",
+                    built.toString().getBytes(StandardCharsets.UTF_8), true);
+        } catch (java.net.SocketTimeoutException e) {
+            channel.lastError = "MiniMax 上游读超时（" + (UPSTREAM_READ_TIMEOUT_MS / 1000) + " 秒未收到数据）";
+            log("[proxy:" + channel.id + "] MiniMax 上游读超时：" + e.getMessage());
+            if (!mmStream.headersSent) {
+                writeErrorWithRetry(out, 504, "upstream_timeout", channel.lastError, null);
+            } else {
+                writeStreamAbort(out, true, true, channel.lastError);
+            }
+        } catch (Exception e) {
+            channel.lastError = String.valueOf(e.getMessage());
+            log("[proxy:" + channel.id + "] MiniMax 转发失败：" + e.getMessage());
+            // 响应头已发时不能再写第二份响应，否则客户端会读到
+            // 「一串合法 SSE + 一个畸形状态行」，报错却是「JSON 解析失败」。
+            if (!mmStream.headersSent) {
+                writeError(out, 502, "network_error",
+                        "MiniMax 上游请求失败（" + base + "）：" + e.getMessage());
+            } else {
+                writeStreamAbort(out, true, true, "MiniMax 上游连接中断：" + e.getMessage());
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * 逐事件把 MiniMax SSE 转成标准 OpenAI SSE 写出去（真流式）。
+     *
+     * @return 零内容时的原因（null = 正常）
+     */
+    private String relayMinimaxStream(InputStream in, OutputStream out, String model,
+                                      StreamState state) throws IOException {
+        MinimaxBridge.StreamTranslator tr = new MinimaxBridge.StreamTranslator(model);
+        Sse.Reader reader = new Sse.Reader(in, 8192);
+        boolean headersWritten = false;
+        try {
+            while (reader.next()) {
+                Sse.Event ev = reader.event();
+                // 心跳 / 注释：原样转发，让客户端与日志都能看出链路还活着
+                if (!ev.hasData) {
+                    if (headersWritten && !ev.rawLine.isEmpty()) {
+                        String line = ev.rawLine.charAt(0) == ':' ? ev.rawLine : ": " + ev.rawLine;
+                        out.write((line + "\n\n").getBytes(StandardCharsets.UTF_8));
+                        out.flush();
+                    }
+                    continue;
+                }
+                String data = ev.data.trim();
+                if (data.isEmpty()) continue;
+                String chunk = tr.onEvent(ev.eventName == null ? "" : ev.eventName, data);
+                if (chunk.isEmpty()) continue;
+                if (!headersWritten) {
+                    writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+                    state.headersSent = true;
+                    headersWritten = true;
+                }
+                out.write(chunk.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        } finally {
+            reader.close();
+        }
+        if (!tr.hasContent()) {
+            return "MiniMax 上游未返回任何内容（只收到空事件）—— 该模型可能当前不可用";
+        }
+        // 正常收尾：补 finish 帧 + usage + [DONE]
+        if (!headersWritten) {
+            writeHeaders(out, 200, "text/event-stream; charset=utf-8", true);
+            state.headersSent = true;
+        }
+        out.write(tr.finish().getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        return null;
+    }
+
+    /**
+     * 把 MiniMax SSE 整段聚合成一条 OpenAI `chat.completion`（非流式兜底）。
+     *
+     * @return 组装好的 JSON 文本；一帧内容都没有时返回 null
+     */
+    private static String aggregateMinimaxStream(String sse, String model) {
+        if (sse == null || sse.isEmpty()) return null;
+        MinimaxBridge.StreamTranslator tr = new MinimaxBridge.StreamTranslator(model);
+        StringBuilder frames = new StringBuilder(1024);
+        Sse.Reader reader = new Sse.Reader(
+                new java.io.ByteArrayInputStream(sse.getBytes(StandardCharsets.UTF_8)), 8192);
+        try {
+            while (reader.next()) {
+                Sse.Event ev = reader.event();
+                if (!ev.hasData) continue;
+                String data = ev.data.trim();
+                if (data.isEmpty() || "[DONE]".equals(data)) continue;
+                String chunk = tr.onEvent(ev.eventName == null ? "" : ev.eventName, data);
+                if (!chunk.isEmpty()) frames.append(chunk);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            reader.close();
+        }
+        if (!tr.hasContent()) return null;
+        // 补收尾帧（finish + usage + [DONE]），再交给聚合器拼成一条 chat.completion
+        frames.append(tr.finish());
+        SseAggregator.Result agg = SseAggregator.aggregateText(frames.toString());
+        if (agg.streamError != null) return null;
+        if (emptyStreamReason(agg) != null) return null;
+        JSONObject built = SseAggregator.toCompletion(agg, "chatcmpl-minimax", model);
+        return built == null ? null : built.toString();
     }
 
     /**
@@ -1936,6 +2272,104 @@ public class Gateway {
     }
 
     /**
+     * 确保渠道上有可用的 Qoder `jt-…` 令牌（cosy 身份的 `security_oauth_token`）。
+     *
+     * <h3>为什么必须走 jobToken 交换</h3>
+     *
+     * cosy 的 Bearer 载荷里带一段**加密的身份 JSON**，其中的
+     * `security_oauth_token` 必须是 jobToken 交换产出的 `jt-…`。
+     * 实测（2026-12-05，真实 PAT，两区域各打一遍）：
+     *
+     * <pre>
+     * security_oauth_token = PAT（pt-…）     → {"code":"105","message":"Login expired"}
+     * security_oauth_token = jt-…            → 正常受理（业务码 10605 排队等）
+     * security_oauth_token = 非空垃圾        → {"code":"101","message":"Signature invalid"}（签名错时才这样）
+     * </pre>
+     *
+     * <p>也就是说上游能区分三件事：签名错（101）、身份里的令牌不是 jobToken（105）、
+     * 以及真正的业务限制（10605 等）。而网关此前一律塞 PAT，于是稳定命中 105
+     * —— 既不是 401 也不是风控，被当作正常业务拒绝透传，表现就是「反代不通」。
+     *
+     * <h3>缓存策略</h3>
+     *
+     * 交换结果留在渠道对象上（{@code qoderOauthToken} / {@code qoderOauthExpiresAt}），
+     * 并在**距过期不足 5 分钟**时重换。上游每次交换都会下发新令牌且旧令牌仍短暂
+     * 有效，所以这里不需要分布式锁；并发请求最多各换一次，不会互相失效。
+     *
+     * @param channel 目标渠道（会就地写回 uid / oauth 令牌）
+     * @param base    cosy 网关根地址
+     * @return 可用的 `jt-…`；失败返回空串（原因写进 channel.lastError）
+     */
+    private String ensureQoderOauthToken(Channel channel, String base) {
+        return ensureQoderOauthToken(channel, base,
+                channel.machineId == null ? "" : channel.machineId);
+    }
+
+    /**
+     * 带 machineId 的重载：jobToken 交换的 cosy 机器头必须与聊天 / 目录一致。
+     */
+    private String ensureQoderOauthToken(Channel channel, String base, String machineId) {
+        String cached = channel.qoderOauthToken == null ? "" : channel.qoderOauthToken;
+        long expMs = channel.qoderOauthExpiresAt;
+        // 还有 5 分钟以上才过期就直接复用
+        if (!cached.isEmpty() && (expMs <= 0 || expMs - System.currentTimeMillis() > 5L * 60L * 1000L)) {
+            return cached;
+        }
+        String credential = channel.accessToken;
+        // 优先用 PAT 换；PAT 失效时用续期令牌再试一次
+        try {
+            QoderCosy.JobToken jt = QoderCosy.exchangeJobToken(base, credential, machineId);
+            applyQoderJobToken(channel, jt);
+            log("[proxy:" + channel.id + "] jobToken 已交换（uid=" + abbreviate(uid0(channel))
+                    + "，过期 " + (jt.expireTime > 0 ? new java.text.SimpleDateFormat(
+                            "MM-dd HH:mm", java.util.Locale.US).format(new java.util.Date(jt.expireTime)) : "未知")
+                    + "）");
+            return channel.qoderOauthToken;
+        } catch (Exception e) {
+            String msg = String.valueOf(e.getMessage());
+            log("[proxy:" + channel.id + "] jobToken 交换失败（PAT）：" + truncate(msg, 200));
+            String refresh = channel.refreshToken == null ? "" : channel.refreshToken;
+            if (!refresh.isEmpty() && refresh.startsWith("drt-")) {
+                try {
+                    QoderCosy.JobToken jt = QoderCosy.exchangeJobToken(base, refresh, machineId);
+                    applyQoderJobToken(channel, jt);
+                    log("[proxy:" + channel.id + "] jobToken 已用 refresh token 交换成功");
+                    return channel.qoderOauthToken;
+                } catch (Exception e2) {
+                    log("[proxy:" + channel.id + "] jobToken 交换失败（refresh）：" + truncate(String.valueOf(e2.getMessage()), 200));
+                    msg = String.valueOf(e2.getMessage());
+                }
+            }
+            // 把真实原因留给调用方展示 —— 不要笼统说「凭据无效」
+            channel.lastError = msg.contains("105") ? "Qoder 登录态已过期（105 Login expired）"
+                    : "Qoder 凭据交换失败：" + truncate(msg, 200);
+            return "";
+        }
+    }
+
+    /** 把 jobToken 结果写进渠道（就地 + 落库，避免每次请求都重新交换）。 */
+    private void applyQoderJobToken(Channel channel, QoderCosy.JobToken jt) {
+        channel.qoderOauthToken = jt.securityOauthToken == null ? "" : jt.securityOauthToken;
+        channel.qoderOauthExpiresAt = jt.expireTime;
+        if (jt.uid != null && !jt.uid.isEmpty()) channel.uid = jt.uid;
+        if (jt.refreshToken != null && !jt.refreshToken.isEmpty()) channel.refreshToken = jt.refreshToken;
+        if (jt.name != null && !jt.name.isEmpty() && (channel.nickname == null || channel.nickname.isEmpty())) {
+            channel.nickname = jt.name;
+        }
+        persistChannel(channel);
+    }
+
+    private static String uid0(Channel c) {
+        return c == null || c.uid == null ? "" : c.uid;
+    }
+
+    /** 只留前 8 位，日志里不要写全量标识。 */
+    private static String abbreviate(String s) {
+        if (s == null) return "";
+        return s.length() <= 8 ? s : s.substring(0, 8) + "…";
+    }
+
+    /**
      * Qoder（国际版 / 国内版）chat 代理。
      *
      * <p>上游是 cosy 网关的**加密推理端点**（不是 OpenAI 兼容端点）：
@@ -1956,8 +2390,8 @@ public class Gateway {
      * {@code {"headers":…,"body":"<真正的 JSON 字符串>","statusCodeValue":200}}，
      * 所以要拆壳后重新拼成标准 SSE 给客户端。
      */
-    private void proxyChatQoder(Channel channel, String payload, boolean wantStream,
-                                OutputStream out) throws IOException {
+    private void proxyChatQoder(Channel channel, String payload, JSONObject reqBody,
+                                boolean wantStream, OutputStream out) throws IOException {
         // ⚠ 这里**不能**用 chatBase(channel)：国际版的 baseUrl 是公开端点
         // `api2-v2.qoder.sh/model/v1`，而加密推理在 `api2.qoder.sh`，
         // 两者不同主机；用错会 404。
@@ -1968,7 +2402,9 @@ public class Gateway {
             return;
         }
 
-        String model = extractModel(payload);
+        // 旧写法 extractModel(payload) 会把整段请求体解析一遍只为取一个字段；
+        // 调用方已经解析好时直接读对象。
+        String model = reqBody != null ? reqBody.optString("model", "") : extractModel(payload);
         if (model.isEmpty()) {
             writeError(out, 400, "invalid_request_error", "请求缺少 model 字段");
             return;
@@ -1980,40 +2416,63 @@ public class Gateway {
             writeError(out, 401, "invalid_request_error", "Qoder 缺少凭据，请重新登录");
             return;
         }
-        String uid = channel.uid == null ? "" : channel.uid;
-        if (uid.isEmpty()) {
-            // 老渠道没存 uid（该字段是后加的）。`dt-` token 不含 uid，
-            // 但积分接口 `sash/api/v2/me/usage` 会回 `qoderUsage.userId` ——
-            // 只要 token 有效就能拿到，用户不用重新登录。
-            uid = Credits.fetchQoderUid(channel, 15_000);
-            if (uid.isEmpty()) {
-                channel.lastError = "Qoder 凭据缺少 uid 且无法自动获取";
-                writeError(out, 401, "invalid_request_error",
-                        "Qoder 凭据缺少 uid（cosy 签名必需），且自动获取失败 —— 请重新登录该渠道");
-                return;
-            }
-            // 回填并落库：下次就不用再查
-            //
-            // ⚠ 必须真的落库。Config.channels() 每次都从 JSON 反序列化出**新对象**，
-            // 这里只改内存里的 channel，请求结束就丢了 —— 于是之后**每一次**
-            // Qoder 请求都要再打一次 uid 接口（多一次上游请求，还可能阻塞 15 秒）。
-            channel.uid = uid;
+
+        // —— 换 jobToken：cosy 身份里的 security_oauth_token 必须是 `jt-…` ——
+        //
+        // 这一条是「Qoder 反代不通」的**真正致命原因**。原先直接把
+        // `channel.accessToken`（= 用户粘贴的 PAT `pt-…`）塞进
+        // `security_oauth_token`，而上游对它稳定回
+        // `{"code":"105","message":"Login expired"}` —— 尽管签名完全正确
+        // （错签名会被单独拦下并回 101 Signature invalid）。
+        //
+        // 结果是「签名有效 + 登录过期」，在网关看来既不是 401 也不是风控，
+        // 于是一直被当成正常的业务拒绝透传出去，用户看到的就是「反代不通」。
+        //
+        // 现在每次聊天前先做一次交换（结果按 token 缓存在渠道对象上，
+        // 见 qoderOauthToken / qoderOauthExpiresAt）。
+        // —— 机器身份：登录时渠道上的 machineId 是唯一来源 ——
+        //
+        // 2026-12-15 用 dsh-our-free-model 的真实 WASM 跑出请求头后核实：
+        //   Cosy-MachineToken 就是传入的 machineId（不是 sha512 派生串），
+        //   Cosy-MachineType 恒为 "5"。
+        // 旧实现每次从 uid / 凭据重新派生 token / type，等于同一账号下
+        // 聊天、探测、jobToken 各自声称不同的机器；这里统一成一份并在
+        // 首次缺失时写回渠道（之后所有路径都用它）。
+        String machineId = channel.machineId == null ? "" : channel.machineId.trim();
+        if (machineId.isEmpty()) {
+            String seed = channel.uid == null ? "" : channel.uid;
+            if (seed.isEmpty()) seed = "cred:" + token;
+            machineId = QoderCosy.deriveMachineId(seed);
+            channel.machineId = machineId;
             persistChannel(channel);
-            log("[proxy:" + channel.id + "] 已自动补全 uid=" + uid);
         }
 
-        // 设备指纹：优先用账号真实 machine_id，缺了才按 uid 派生。
-        String machineId = channel.machineId == null ? "" : channel.machineId;
-        String machineType = "5";
-        if (machineId.isEmpty()) {
-            try {
-                String[] fp = QoderCosy.fingerprint(uid);
-                machineId = fp[0];
-                machineType = fp[1];
-            } catch (Exception e) {
-                machineId = uid;
+        String oauthToken = ensureQoderOauthToken(channel, base, machineId);
+        if (oauthToken.isEmpty()) {
+            // 走到这里说明交换失败，lastError 里已经有具体原因
+            String why = channel.lastError == null || channel.lastError.isEmpty()
+                    ? "Qoder 凭据交换失败" : channel.lastError;
+            writeError(out, 401, "invalid_request_error", why + " —— 请在 App 里重新粘贴 PAT");
+            return;
+        }
+
+        String uid = channel.uid == null ? "" : channel.uid;
+        if (uid.isEmpty()) {
+            // 老渠道没存 uid（该字段是后加的）。现在的来源是 jobToken 响应里的
+            // `id` 字段 —— 交换成功时已经由 ensureQoderOauthToken 回填。
+            uid = channel.uid == null ? "" : channel.uid;
+            if (uid.isEmpty()) {
+                channel.lastError = "Qoder 凭据缺少 uid";
+                writeError(out, 401, "invalid_request_error",
+                        "Qoder 凭据缺少 uid（cosy 签名必需），且 jobToken 交换没带回 uid —— 请重新登录该渠道");
+                return;
             }
         }
+
+        // 机器身份已在上方解析并持久化：machineToken 与 machineId 相同、
+        // machineType 固定 "5"（真实 WASM 输出，不再用 uid 冒充机器）。
+        String machineToken = machineId;
+        String machineType = QoderCosy.COSY_MACHINE_TYPE;
 
         String url = base + LoginProviders.QODER_ALGO_PATH;
 
@@ -2021,13 +2480,20 @@ public class Gateway {
         // 同 ZCode：流式转发是否已经写出响应头。
         StreamState qoderStream = new StreamState();
         try {
-            String inferBody = buildQoderInferBody(model, payload, channel.modelSpecs.get(model));
+            // 已经解析过就吃对象（省一次全量解析）；否则退回字符串版
+            String inferBody = reqBody != null
+                    ? buildQoderInferBody(model, reqBody, channel.modelSpecs.get(model))
+                    : buildQoderInferBody(model, payload, channel.modelSpecs.get(model));
             String encodedBody = QoderCosy.cosyEncode(inferBody.getBytes("UTF-8"));
 
+            // ⚠ 身份里的 security_oauth_token 用 `jt-…`，**不是** PAT
             QoderCosy.Session session = QoderCosy.newSession(
-                    uid, channel.nickname, token, machineId, machineId, machineType);
+                    uid, channel.nickname, oauthToken, machineId, machineId, machineType);
             String payloadB64 = QoderCosy.buildPayloadB64(session.info);
-            String date = QoderCosy.rfc1123();
+            // ⚠ Bearer 签名族的 date 是 **Unix 秒**，不是 RFC1123。
+            //   两者混用时签名自身是自洽的（服务端按你给的值重算），所以
+            //   「验签能过、时间窗口校验却把请求当畸形」——极难排查。
+            String date = QoderCosy.cosyDateSeconds();
             String sig = QoderCosy.signRequest(payloadB64, session.cosyKey, date,
                     encodedBody, QoderCosy.pathSigFrom(url));
             String auth = QoderCosy.composeBearer(payloadB64, sig);
@@ -2039,23 +2505,40 @@ public class Gateway {
             conn.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "text/event-stream");
-            // 官方客户端的 UA：不设的话 HttpURLConnection 会发 Java/xxx，
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            // 官方 CLI 的 UA：不设的话 HttpURLConnection 会发 Java/xxx，
             // 那是**所有渠道里最明显的一条「不是官方客户端」的特征**。
             conn.setRequestProperty("User-Agent", LoginProviders.qoderUserAgent());
             conn.setRequestProperty("Authorization", auth);
             conn.setRequestProperty("cosy-key", session.cosyKey);
             conn.setRequestProperty("cosy-user", uid);
             conn.setRequestProperty("cosy-machineid", machineId);
-            conn.setRequestProperty("cosy-machinetoken", machineId);
+            // 2026-12-15 用真实 WASM 输出核实：Cosy-MachineToken 就是传入的
+            // machineId，Cosy-MachineType 恒为 "5"。旧实现发的是
+            // sha512 派生串 / md5 前 18 位，属于自造的字段值。
+            conn.setRequestProperty("cosy-machinetoken", machineToken);
             conn.setRequestProperty("cosy-machinetype", machineType);
-            conn.setRequestProperty("cosy-clienttype", "5");
-            conn.setRequestProperty("cosy-business-product", "cli");
+            // ⚠ 这一对必须成对用 COSY_CLIENT_TYPE / COSY_VERSION_HEADER。
+            //   2026-12-14 按 dsh-our-free-model 的 channel-pack 规格对齐：
+            //   5 / 1.1.49（插件 `qoder-product.ts` 的 clientMetadata 与
+            //   `qoder-wasm.ts` 的 COSY_VERSION）。旧值 10 / 1.1.69 来自另一套
+            //   实测（dsh-connect-qoder），两边冲突，按用户决定以插件为准。
+            conn.setRequestProperty("cosy-clienttype", QoderCosy.COSY_CLIENT_TYPE);
+            // ⚠ product 随插件回到 `cli`（插件 clientMetadata.business_product）。
+            conn.setRequestProperty("cosy-business-product", QoderCosy.COSY_BUSINESS_PRODUCT);
             conn.setRequestProperty("cosy-business-type", "agent");
             conn.setRequestProperty("cosy-scene", "assistant");
-            conn.setRequestProperty("cosy-version", QoderCosy.COSY_VERSION);
+            conn.setRequestProperty("cosy-version", QoderCosy.COSY_VERSION_HEADER);
             conn.setRequestProperty("cosy-date", date);
+            // 插件 dataPolicyAgreed 默认 false → WASM 输出 disagree。
+            conn.setRequestProperty("cosy-data-policy", QoderCosy.COSY_DATA_POLICY);
+            conn.setRequestProperty("login-version", "v2");
             conn.setRequestProperty("X-Model-Key", model);
             conn.setRequestProperty("X-Model-Source", "system");
+            // 指纹伪装：Qoder 是 Go 客户端画像（`Go-http-client/2.0`），
+            // 补浏览器头会立刻与 UA 矛盾 —— 这里实际不补任何头，接入是为了
+            // 「所有出站路径都过同一道闸」这件事没有例外。
+            Fingerprint.apply(conn, channel);
 
             java.io.OutputStream body = conn.getOutputStream();
             // ⚠ 必须显式定长：另三条链路（主路径 / ZCode / CodeArts）都设了
@@ -2375,28 +2858,70 @@ public class Gateway {
      * @param spec 该模型的规格；null 时退回安全缺省值
      */
     public static String buildQoderInferBody(String model, String openaiPayload, ModelSpec spec) {
+        org.json.JSONObject req = null;
+        if (openaiPayload != null && !openaiPayload.isEmpty()) {
+            try {
+                req = new org.json.JSONObject(openaiPayload);
+            } catch (Exception ignored) {
+                // 与旧实现一致：解析不了就按「没有历史、全用缺省」继续
+            }
+        }
+        return buildQoderInferBody(model, req, spec);
+    }
+
+    /**
+     * 同 {@link #buildQoderInferBody(String, String, ModelSpec)}，但直接吃
+     * **已经解析好**的请求体 —— 网关热路径上它已被 handleChat 解析过，
+     * 没必要为了读几个字段把整段 messages 再解析一遍。
+     *
+     * @param req 请求体对象；传 null 等价于「请求体里没有可用字段」
+     */
+    public static String buildQoderInferBody(String model, org.json.JSONObject req, ModelSpec spec) {
         String text = "";
         java.util.List<org.json.JSONObject> history = new java.util.ArrayList<org.json.JSONObject>();
+        // system 文本、调用方 tools、以及与历史一起转发的 tool_calls / tool_call_id。
+        // 2026-12-14 按 dsh-our-free-model channel-pack（qoder-wasm）
+        // buildQoderInferPayload 对齐：旧实现把 system 与 tools 一律写成空数组，
+        // 模型拿不到系统提示、也只能靠正文 XML 臆造工具调用（插件注释记过的真实缺陷）。
+        StringBuilder systemText = new StringBuilder();
+        JSONArray tools = null;
         boolean reasoning = false;
         int maxTokens = 4096;
         String effort = "";
+        if (req == null) req = new org.json.JSONObject();
         try {
-            org.json.JSONObject req = new org.json.JSONObject(openaiPayload);
             org.json.JSONArray msgs = req.optJSONArray("messages");
             if (msgs != null) {
                 for (int i = 0; i < msgs.length(); i++) {
                     org.json.JSONObject m = msgs.optJSONObject(i);
                     if (m == null) continue;
                     String role = m.optString("role", "user");
-                    String content = m.optString("content", "");
-                    if ("system".equals(role)) continue;
+                    if ("system".equals(role) || "developer".equals(role)) {
+                        String st = contentTextOf(m.opt("content"));
+                        if (!st.isEmpty()) {
+                            if (systemText.length() > 0) systemText.append("\n");
+                            systemText.append(st);
+                        }
+                        continue;
+                    }
+                    String content = contentTextOf(m.opt("content"));
                     if ("user".equals(role)) text = content;
                     org.json.JSONObject h = new org.json.JSONObject();
                     h.put("role", role);
                     h.put("content", content);
+                    // 工具轮次的另一半：不转 tool_calls / tool_call_id，上游只看到
+                    // 一串「assistant 说了一句话」，agent 会停在原地。
+                    JSONArray toolCalls = m.optJSONArray("tool_calls");
+                    if (toolCalls != null && toolCalls.length() > 0) h.put("tool_calls", toolCalls);
+                    if ("tool".equals(role)) {
+                        String tcid = m.optString("tool_call_id", "");
+                        if (!tcid.isEmpty()) h.put("tool_call_id", tcid);
+                    }
                     history.add(h);
                 }
             }
+            // 顶层 tools：OpenAI 形状与插件 qoder-wasm 的原样透传一致
+            tools = req.optJSONArray("tools");
             // ---- 参数：客户端显式指定的优先，否则用规格里的真实值 ----
             String reqEffort = req.optString("reasoning_effort", "").trim();
             if (!reqEffort.isEmpty()) {
@@ -2487,11 +3012,26 @@ public class Gateway {
             mcfg.put("max_input_tokens", inputTokens);
             p.put("model_config", mcfg);
             p.put("custom_model", (Object) null);
-            p.put("system", new org.json.JSONArray());
+            // system：与插件一致 —— 有调用方 system 就发 `[{type:text,text:…}]`，
+            // 没有就空数组（插件：`ask.systemText ? [{type:"text",text:…}] : []`）。
+            org.json.JSONArray sysArr = new org.json.JSONArray();
+            if (systemText.length() > 0) {
+                org.json.JSONObject sysBlock = new org.json.JSONObject();
+                sysBlock.put("type", "text");
+                // 插件会做 compatibleHarnessIdentity：把 DSH 身份句换成中性的
+                // 「You are an AI assistant.」，避免暴露第三方 CLI 身份。
+                sysBlock.put("text", systemText.toString()
+                        .replace("You are an AI agent, powered by DeepSeek Harness.",
+                                "You are an AI assistant."));
+                sysArr.put(sysBlock);
+            }
+            p.put("system", sysArr);
             org.json.JSONArray arr = new org.json.JSONArray();
             for (org.json.JSONObject h : history) arr.put(h);
             p.put("messages", arr);
-            p.put("tools", new org.json.JSONArray());
+            // tools：顶层原样透传（客户端发的是 OpenAI 形状；插件同款）。
+            // 没有就是空数组而不是缺字段（与插件 `tools: ask.tools ?? []` 一致）。
+            p.put("tools", tools == null ? new org.json.JSONArray() : tools);
             org.json.JSONObject params = new org.json.JSONObject();
             params.put("max_tokens", maxTokens);
             // 上下文预算也要显式给出：上游会用它做截断与后端选择。
@@ -2509,6 +3049,36 @@ public class Gateway {
         } catch (Exception ignore) {
         }
         return p.toString();
+    }
+
+    /**
+     * 把 OpenAI 的 content（字符串 / 块数组 / null）取成纯文本。
+     *
+     * <p>与插件 {@code qoderContentText} 一致：块数组只拼 {@code type=text} 块。
+     * 旧实现用 {@code optString("content","")} 读对象会被转成 toString()，
+     * 数组会变成 "[{...}]" 这样一段 JSON 文本发给上游 —— 看似非空，实则语义错位。
+     */
+    private static String contentTextOf(Object content) {
+        if (content == null) return "";
+        if (content instanceof String) return (String) content;
+        if (content instanceof org.json.JSONArray) {
+            org.json.JSONArray arr = (org.json.JSONArray) content;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < arr.length(); i++) {
+                Object raw = arr.opt(i);
+                if (raw instanceof String) {
+                    sb.append(raw);
+                    continue;
+                }
+                org.json.JSONObject part = arr.optJSONObject(i);
+                if (part == null) continue;
+                if ("text".equals(part.optString("type", ""))) {
+                    sb.append(part.optString("text", ""));
+                }
+            }
+            return sb.toString();
+        }
+        return String.valueOf(content);
     }
 
     /** 读尽输入流并当 UTF-8 文本返回（用于错误体；与已有的二进制 readAll 区分）。 */
@@ -2579,8 +3149,8 @@ public class Gateway {
      * `APIG.0301 Unauthorized`，界面提示重新登录（续期在
      * {@link #ensureFreshToken} 里先试过）。
      */
-    private void proxyChatCodeArts(Channel channel, String payload, boolean wantStream,
-                                   OutputStream out) throws IOException {
+    private void proxyChatCodeArts(Channel channel, String payload, JSONObject reqBody,
+                                   boolean wantStream, OutputStream out) throws IOException {
         boolean streamStarted = false;
         String base = chatBase(channel);
         if (base.isEmpty()) {
@@ -2590,7 +3160,8 @@ public class Gateway {
             return;
         }
         String url = base + "/chat/completions";
-        String model = extractModel(payload);
+        // 同 Qoder：有人已经解析过就不再为取 model 把整段请求体解析一遍
+        String model = reqBody != null ? reqBody.optString("model", "") : extractModel(payload);
 
         // ⚠ CodeArts 走的是**独立分支**（在 proxyChat 里就 return 了），
         //   不经过 `shapeUpstreamPayload` —— 于是 ModelSpec 里的
@@ -2601,7 +3172,7 @@ public class Gateway {
         //
         //   所以这里补一次整形。顺序与主路径一致（参数 → 流式），
         //   且「什么都没改」时原样发原字节（见 shapeCodeArtsPayload）。
-        String shapedPayload = shapeCodeArtsPayload(payload, channel, model);
+        String shapedPayload = shapeCodeArtsPayload(payload, reqBody, channel, model);
         if (LoginProviders.isCodeArtsBenefitModel(model)) {
             // 福利模型的 max_tokens 上限更死（免费档常见 65536），已由
             // CODEARTS_MAX_TOKENS_CEILING 统一夹住，这里不需要第二套规则。
@@ -2667,6 +3238,9 @@ public class Gateway {
             }
             conn.setRequestProperty("Chat-Id", chatId);
             conn.setRequestProperty("Session-Id", chatId);
+            // 指纹伪装：CodeArts 是门户里的 Web IDE，补 Accept-Language 与
+            // 严格档下的 X-Requested-With。华为云签名头全在受保护名单里，不动。
+            Fingerprint.apply(conn, channel);
 
             byte[] body = shapedPayload.getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(body.length);
@@ -2851,6 +3425,21 @@ public class Gateway {
     }
 
     /**
+     * 取请求体的 JSON 对象：优先复用调用方已经解析好的那份。
+     *
+     * <p>只在「没有人解析过」时才从字符串解析（离线验证与旧的字符串签名走这条路）。
+     * 解析失败照旧抛出去，由各链路回 400 —— 与原来在链路里直接 new 的行为一致。
+     *
+     * @param payload  请求体原文；{@code reqBody} 非空时不会被用到
+     * @param reqBody  已解析的请求体，可为 null
+     */
+    private static org.json.JSONObject requestBodyOf(String payload, org.json.JSONObject reqBody)
+            throws Exception {
+        if (reqBody != null) return reqBody;
+        return new org.json.JSONObject(payload == null ? "" : payload);
+    }
+
+    /**
      * 随机 trace / chat id（32 位 hex）。
      *
      * <p>⚠ 复用同一个 SecureRandom 实例：构造 SecureRandom 相对昂贵
@@ -2923,6 +3512,16 @@ public class Gateway {
         LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
         if (spec == null) return channel;
 
+        // 反封号：续期也是打上游账号，冷却/暂停期间跳过（不然后续每个请求
+        // 都会用过期 token 再续期、再被拒，风控越滚越重）。
+        try {
+            if (guard != null && guard.background(channel).allowed == false) {
+                log("[login:" + channel.id + "] 渠道处于风控冷却/暂停，本次跳过续期");
+                return channel;
+            }
+        } catch (RuntimeException ignored) {
+        }
+
         try {
             Channel renewed;
             if (spec.supportsDeviceFlow) {
@@ -2964,6 +3563,14 @@ public class Gateway {
         if (channel.refreshToken.isEmpty()) {
             log("[login:" + channel.id + "] 临时凭据已过期，且没有 refresh_token，请重新登录");
             return channel;
+        }
+        // 反封号：同 ensureFreshToken，冷却/暂停期间不续期
+        try {
+            if (guard != null && guard.background(channel).allowed == false) {
+                log("[login:" + channel.id + "] 渠道处于风控冷却/暂停，本次跳过续期");
+                return channel;
+            }
+        } catch (RuntimeException ignored) {
         }
         CodeArtsLogin.DpopKey key = CodeArtsLogin.jwkFromStore(channel.dpopJwk);
         if (key == null) {
@@ -3408,9 +4015,9 @@ public class Gateway {
      */
     public static byte[] shapeUpstreamPayload(String payload, JSONObject reqBody,
                                               Channel channel, LoginProviders.Spec cap) {
-        if (payload == null) return EMPTY_BYTES;
         org.json.JSONObject req = reqBody;
         if (req == null) {
+            if (payload == null) return EMPTY_BYTES;
             try {
                 req = new org.json.JSONObject(payload);
             } catch (Exception e) {
@@ -3431,11 +4038,19 @@ public class Gateway {
             // ④ 首条必须是 system
             if (cap.requiresSystemFirst) changed |= applyEnsureSystemFirst(req);
         }
-        if (!changed) {
+        // Raccoon 聊天请求体恒 stream:true（插件 raccoon-adapter buildBody）
+        if (LoginProviders.RACCOON.equals(channel.loginType)) {
+            changed |= applyForceStream(req);
+        }
+        if (!changed && payload != null) {
             // 与旧实现一样：什么都没改就把原字节发出去（省一次序列化，
             // 也让日志里看到的请求体与客户端发的逐字节一致）
             return payload.getBytes(StandardCharsets.UTF_8);
         }
+        // 改过，或者调用方没有预先 toString()（payload 为 null）：到这一步才序列化。
+        // 旧实现在 handleChat 里先无条件 toString() 一次，整形改了之后在这里再
+        // 序列化一次 —— WorkBuddy 这类「四项整形都会动」的渠道每条请求白付一次
+        // 全量序列化。现在**任何渠道每条请求最多序列化一次**。
         return req.toString().getBytes(StandardCharsets.UTF_8);
     }
 
@@ -3468,6 +4083,19 @@ public class Gateway {
         } catch (Exception e) {
             return payload;   // 不是 JSON：交给上游报错
         }
+        return shapeCodeArtsPayload(payload, req, channel, model);
+    }
+
+    /**
+     * 同 {@link #shapeCodeArtsPayload(String, Channel, String)}，但吃
+     * **已经解析好**的请求体（整形改的就是这个对象）。
+     *
+     * @param payload 请求体原文；**可以为 null**。网关热路径不再预先
+     *                {@code toString()}，所以没有「原字节」可发 —— 此时改没改
+     *                都只序列化一次
+     */
+    public static String shapeCodeArtsPayload(String payload, org.json.JSONObject req,
+                                              Channel channel, String model) {
         try {
             ModelSpec spec = specFor(channel, model);
             boolean changed = false;
@@ -3498,10 +4126,12 @@ public class Gateway {
                     changed = true;
                 }
             }
-            return changed ? req.toString() : payload;
+            // 什么都没改：有原文就发原文；没有原文（payload 为 null）才序列化
+            return changed || payload == null ? req.toString() : payload;
         } catch (Exception e) {
             // 任何异常都退回原字节：整形失败不该让请求发不出去
-            return payload;
+            // （没有原文可退时才序列化一次）
+            return payload != null ? payload : req.toString();
         }
     }
 
@@ -3613,7 +4243,27 @@ public class Gateway {
             }
 
             String eff = req.optString("reasoning_effort", "").trim();
-            if (eff.isEmpty() && spec.defaultEffort != null && !spec.defaultEffort.isEmpty()) {
+            if (LoginProviders.RACCOON.equals(channel.loginType)) {
+                // Raccoon 的思考开关走 `extra_body.thinking`，**不是** 顶层
+                // `reasoning_effort`（插件实测：放顶层会被静默忽略，连非法值
+                // 都不报错）。档位只有 on / off 两档：
+                //     off  → {"extra_body":{"thinking":{"type":"disabled"}}}
+                //     其它 → {"extra_body":{"thinking":{"type":"enabled"}}}
+                // 不传档位时**不发该字段**，保持服务端默认（= 开）。
+                if (!eff.isEmpty() || (spec.defaultEffort != null && !spec.defaultEffort.isEmpty())) {
+                    String want = !eff.isEmpty() ? eff : spec.defaultEffort;
+                    org.json.JSONObject thinking = new org.json.JSONObject();
+                    thinking.put("type", "off".equalsIgnoreCase(want) ? "disabled" : "enabled");
+                    org.json.JSONObject extraBody = new org.json.JSONObject();
+                    extraBody.put("thinking", thinking);
+                    req.put("extra_body", extraBody);
+                    // 顶层这个字段对 Raccoon 无意义。⚠ 不用 req.remove：
+                    // 桌面验证的 org.json 替身没有该方法，写了会编译不过
+                    // （真机有，但这里要两边都能跑）。改写成显式 null 语义
+                    // 反而会把 "reasoning_effort":null 发出去，所以宁可留着。
+                    changed = true;
+                }
+            } else if (eff.isEmpty() && spec.defaultEffort != null && !spec.defaultEffort.isEmpty()) {
                 req.put("reasoning_effort", spec.defaultEffort);
                 changed = true;
             }

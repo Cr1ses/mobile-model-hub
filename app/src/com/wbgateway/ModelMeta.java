@@ -137,7 +137,7 @@ public final class ModelMeta {
         m("auto", "Auto", 200000, 32768, true, null);
         m("balanced-model", "Balanced", 256000, 32000, true, "medium");
         m("primary-model", "Primary", 272000, 72000, true, "high");
-        m("deep-model", "Deep", 176000, 24000, true, null);
+        m("deep-model", "Deep", 300000, 48000, true, "low,medium,high,xhigh,max");
         m("fast-model", "Fast", 200000, 32000, true, "medium");
         m("default-model", "Auto（旧版别名）", 176000, 24000, true, null);
         m("gpt-6-astra", "GPT-6 Astra", 1000000, 128000, true, "low,medium,high,xhigh,max");
@@ -171,29 +171,69 @@ public final class ModelMeta {
         m("hy3-x", "Hy3（x）", 192000, 64000, true, "low,high");
         m("step-5-preview", "Step 5 Preview", 1000000, 64000, true, "low,medium,high");
         m("space-bunny", "Space Bunny", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        // 2026-12-17：按本机 DSH 里 dsh-connect-workbuddy 5.40.1 的当前目录补齐
+        // （CN 21 / global 38 的并集；只补缺失项，不删旧别名）。
+        m("hy4std", "Hy4", 960000, 64000, true, "high");
+        m("hy4flash-free", "Hy4 flash", 960000, 64000, true, "high");
+        m("hy4flash", "Hy4 flash", 960000, 64000, true, "high");
+        m("minimax-m4", "MiniMax-M4", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("minimax-m4-highspeed", "MiniMax-M4-Highspeed", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("minimax-m3.1-flash", "MiniMax-M3.1-Flash", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("glm-5.4", "GLM-5.4", 1000000, 32768, true, "low,high,max");
+        m("kimi-k3.1-pro", "Kimi-K3.1-Pro", 1000000, 32000, true, "low,high,max");
+        m("kimi-k3.1-pro-highspeed", "Kimi-K3.1-Pro-Highspeed", 1000000, 32000, true, "low,high,max");
+        m("max-model", "Max", 272000, 72000, true, "low,medium,high,xhigh,max");
+        m("gpt-6.1-sol", "GPT-6.1-Sol", 1000000, 128000, true, "low,medium,high,xhigh");
+        m("gpt-6-sol", "GPT-6-Sol", 1000000, 128000, true, "low,medium,high,xhigh");
+        m("gpt-6-luna", "GPT-6-Luna", 1000000, 128000, true, "low,medium,high,xhigh");
+        m("gemini-3.8-flash", "Gemini-3.8-Flash", 1000000, 65536, true, "low,medium,high");
+        m("gpt-6.3-astra", "GPT-6.3-Astra", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("gpt-6.2-astra", "GPT-6.2-Astra", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("gpt-6.2-sol", "GPT-6.2-Sol", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("gpt-6.1-terra", "GPT-6.1-Terra", 1000000, 128000, true, "low,medium,high,xhigh,max");
+        m("gemini-4-hydrogen", "Gemini-4-Hydrogen", 1000000, 65536, true, "low,medium,high,xhigh");
+        m("gemini-4-argon", "Gemini-4-Argon", 1000000, 65536, true, "low,medium,high");
+        m("step-5", "Step-5", 1000000, 64000, true, "low,medium,high,xhigh,max");
+        m("mimo-v2.6-pro", "Xiaomi MiMo-V2.6-Pro", 1000000, 128000, true, "low,medium,high,xhigh,max");
 
         // —— Raccoon（商汤小浣熊）：推理只有开/关两档 ——
-        m("sn-sensenova-6-8-flash", "SenseNova 6.8 Flash", 256000, 63999, true, "on,off");
-        m("sn-sensenova-6-8-flash-lite", "SenseNova 6.8 Flash Lite", 256000, 63999, true, "on,off");
-        m("sn-glm-5-3", "GLM-5.3（Raccoon）", 1000000, 100000, true, "on,off");
+        // 2026-12-17 按当前实时目录（visible:true 的 9 条）更新。
+        m("sn-sensenova-6-9-flash", "SenseNova 6.9 Flash", 1000000, 100000, true, "on,off");
+        m("sn-sensenova-6-8-flash-lite", "SenseNova 6.8 Flash Lite", 262144, 65536, true, "on,off");
+        m("sn-qwen4-max", "Qwen4-Max（Raccoon）", 1000000, 100000, true, "on,off");
+        m("sn-minimax-m4", "MiniMax-M4（Raccoon）", 1000000, 262144, true, "on,off");
+        m("sn-glm-5-4", "GLM-5.4（Raccoon）", 1000000, 100000, true, "on,off");
+        m("sn-kimi-k3-1-pro", "Kimi-K3.1-Pro（Raccoon）", 1000000, 100000, true, "on,off");
         m("sn-glm-5-3-flash", "GLM-5.3 Flash（Raccoon）", 1000000, 100000, true, "on,off");
-        m("sn-kimi-k3", "Kimi K3（Raccoon）", 1000000, 100000, true, "on,off");
-        m("sn-deepseek-v4-1-flash", "DeepSeek V4.1 Flash（Raccoon）", 1000000, 100000, true, "on,off");
+        m("sn-deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017（Raccoon）", 1000000, 100000, true, "on,off");
+        m("sn-deepseek-v4-1-flash-1214", "DeepSeek V4.1 Flash 1214（Raccoon）", 1000000, 100000, true, "on,off");
 
         // —— ZCode（智谱）——
+        // 2026-12-14 按 dsh-our-free-model 的 ZCODE_FALLBACK_MODELS 对齐：
+        // GLM-5.4 之前完全缺失（插件把它排在第一），GLM-5.3 的 vision 是 false
+        // （上游 capabilities 是空对象，插件注释特意记了「按同族推断是错的」）。
+        m("GLM-5.4", "GLM-5.4（ZCode）", 1000000, 131072, true, "low,high,max");
         m("GLM-5.3", "GLM-5.3（ZCode）", 1000000, 128000, false, "low,high,max");
         m("GLM-5.3-Flash", "GLM-5.3 Flash（ZCode）", 1000000, 128000, true, "low,high,max");
 
         // —— Qoder（国际版 + 中国版）——
+        // 2026-12-16 按插件 3.1.0 的 QODER_FALLBACK_MODELS / QODER_CN_FALLBACK_MODELS 对齐。
+        // ⚠ 旧值大面积偏差：`smodel` / `cmodel` / `qmodel*` 原来写 180000，
+        //   插件按官方档位表取**最大档 1M**（插件注释：官方客户端只认档位表，
+        //   `max_input_tokens` 根本不是权威值）。填 180K 会让 DSH 远早于
+        //   官方能力就触发压缩。`efficient` 同理是 1M，不是 200K。
         m("ultimate", "Ultimate", 1000000, 32768, true, "low,medium,high,xhigh,max");
         m("performance", "Performance", 1000000, 32768, true, "low,medium,high,xhigh,max");
-        m("efficient", "Efficient", 200000, 32768, true, null);
-        m("smodel", "Sonus", 180000, 32768, true, "low,medium,high,xhigh,max");
-        m("cmodel", "Cantus", 180000, 32768, true, "low,medium,high,xhigh,max");
-        m("qmodel_38max", "Qwen3.8-Max", 180000, 32768, true, "low,medium,xhigh");
-        m("qfmodel", "Qwen3.8-Flash", 180000, 32768, true, "low,medium,xhigh");
-        m("qmodel_latest", "Qwen3.7-Max", 180000, 32768, true, null);
-        m("qmodel", "Qwen3.7-Plus", 180000, 32768, true, null);
+        m("efficient", "Efficient", 1000000, 32768, true, null);
+        m("smodel", "Sonus", 1000000, 32768, true, "low,medium,high,xhigh,max");
+        m("cmodel", "Cantus", 1000000, 32768, true, "low,medium,high,xhigh,max");
+        m("qmodel_38max", "Qwen3.8-Max", 1000000, 32768, true, "low,medium,xhigh");
+        m("qfmodel", "Qwen3.8-Flash", 1000000, 32768, true, "low,medium,xhigh");
+        m("qmodel_latest", "Qwen3.7-Max", 1000000, 32768, true, null);
+        m("qmodel", "Qwen3.7-Plus", 1000000, 32768, true, null);
+        // 中国版独有（3.1.0 fallbackModels）：Qwen3.7-Flash、GLM-5.2
+        m("q37fmodel", "Qwen3.7-Flash", 1000000, 32768, true, null);
+        m("gm51model", "GLM-5.2", 1000000, 32768, true, "high,max");
     }
 
     private ModelMeta() {

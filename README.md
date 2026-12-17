@@ -2,21 +2,23 @@
 
 > 应用显示名仍是 **统一API网关**；项目名用 Mobile Model Hub，强调「在手机上把多个模型聚合成一个端点」这件事。
 
-在手机上**直接登录** WorkBuddy / Qoder / ZCode / Raccoon / 华为 CodeArts 等平台账号，或用 API Key 接任意
-OpenAI 兼容上游，聚合成 **1 个端点**，供同一部手机上的其他 AI 应用调用。
+在手机上**直接登录** WorkBuddy / Qoder / ZCode / Raccoon / 华为 CodeArts / MiniMax Code
+等平台账号，或用 API Key 接任意 OpenAI 兼容上游，聚合成 **1 个端点**，
+供同一部手机上的其他 AI 应用调用。
 
 ```
 手机内登录 WorkBuddy 国际版 ─┐
 手机内登录 WorkBuddy 国内版 ─┤
-手机内登录 Qoder / Qoder CN ─┼─→ 本 APK（127.0.0.1:8787/v1）─→ Cherry Studio / ChatBox 等
-手机内登录 ZCode / Raccoon  ─┤        1 个 BaseURL + 1 个 Key
-手机内登录 华为 CodeArts    ─┤
+手机内登录 Qoder / Qoder CN ─┤
+手机内登录 ZCode / Raccoon  ─┼─→ 本 APK（127.0.0.1:8787/v1）─→ Cherry Studio / ChatBox 等
+手机内登录 华为 CodeArts    ─┤        1 个 BaseURL + 1 个 Key
+手机内登录 MiniMax Code     ─┤
 自己的 API Key（DeepSeek 等）─┘
 ```
 
 ## 安装
 
-把 [`MobileModelHub.apk`](MobileModelHub.apk) 传到手机安装（约 129 KB，已签名）。
+把 [`MobileModelHub.apk`](MobileModelHub.apk) 传到手机安装（约 253 KB，已签名）。
 支持 Android 7.0（API 24）及以上。用 Android Debug 签名，安装时允许「未知来源」即可。
 
 > **升级不会丢数据**：签名密钥固定在项目目录（`debug.keystore`），
@@ -170,8 +172,8 @@ App「账号」页，**七个渠道全部支持在 App 内完成登录**：
 | **WorkBuddy（国内版）** | 同上 | `copilot.tencent.com` / codebuddy.cn |
 | **Qoder** | 打开登录页 → 自动完成 | 设备码式 PKCE，选完账号自动回 App |
 | **Qoder（中国版）** | 同上 | `qoder.cn` |
-| **ZCode（智谱）** | **App 内页面登录（自动识别）** | 内置 WebView 截获 `zcode://` 回调，无须任何操作 |
-| **Raccoon（商汤）** | **App 内页面登录（手机号 + 短信验证码）** | 见下文，为什么不能做成原生表单 |
+| **ZCode（智谱）** | **App 内页面登录（CLI 授权流）** | `oauth/cli/init` 拿授权页 + 按 `flow_id` 轮询，**不用复制 code** |
+| **Raccoon（商汤）** | **扫码登录（App 内出二维码）** | 本地生成 code → 画二维码 → 轮询 `login_with_qrcode_code` |
 | **华为 CodeArts** | **App 内页面登录（华为账号）** | 内置 WebView 截获 `127.0.0.1:…/oauth/callback`，换到华为云临时凭据 |
 
 > **七个渠道全部是「点一下 → 登录 → 自动回 App」**，不需要复制粘贴任何东西。
@@ -271,16 +273,29 @@ cookieName 形如 `*xhx_token`
 > `NetworkOnMainThreadException`，症状是「登录成功的瞬间 App 崩掉」。
 > **桌面验证抓不到这个问题**（桌面没有这条限制），只能靠真机跑出来。
 
-### 4c. ZCode 为什么必须粘一次 code
+### 4c. ZCode：CLI 授权流，不需要粘 code（2026-12-14 按插件重写）
 
-它的回调是**自定义 scheme**（`zcode://oauth/callback`）。浏览器认得这个 scheme，
-但只有装了 ZCode 桌面端的机器才有人接它 —— 手机上没有任何应用响应，
-页面会停在那个地址上。
+旧实现走的是「`bigmodel.cn/login` → 回调 `zcode://oauth/callback` → 用户从
+地址栏复制 `code` 回 App」。它的根本问题是：`zcode://` 只有装了 ZCode 桌面端
+的机器才有人接，手机上页面会停在那儿，用户必须手工搬一次 code。
 
-所以最短的可走通路径是：登录完成后从地址栏把 `code=…` 那一段复制回 App。
-App 会从三种形态里自动抠出 code（完整 URL / `code=xxx` / 纯 code），
-粘错东西（比如把 `state=…` 粘进来）会明确提示「没读到有效的 code」，
-不会拿无效串去换 token。
+现在按 `dsh-our-free-model` 的 `zcode-login.ts` 改成**官方 CLI 授权流**：
+
+```text
+POST https://zcode.z.ai/api/v1/oauth/cli/init
+  Authorization: Bearer <flowSecret>       ← 自己生成的 32 字节 hex，不是用户凭据
+  User-Agent: ZCode/<ver> / HTTP-Referer / X-ZCode-App-Version / X-Platform: win32
+  body {"provider":"bigmodel"}
+  → {data:{flow_id, authorize_url, expires_at, poll_interval_sec}}
+
+GET https://zcode.z.ai/api/v1/oauth/cli/poll/<flowId>
+  → status: pending / failed / ready
+    ready 时 data.token = zcodeJwt，data.bigmodel 或 data.zai 带第三方 access_token，
+            data.user.user_id / name / email
+```
+
+App 打开 `authorize_url` 让用户登录，同时在后台按 `poll_interval_sec` 轮询；
+拿到 `ready` 就自动落库。全程不需要复制任何东西。
 
 ### 各渠道的登录链路（均从生产包逆向确认，并做过真实请求验证）
 
@@ -332,47 +347,52 @@ poll code: 11217 | msg: login ing...
 - **`machine_id` 必须存下来**：Qoder 的令牌与它绑定，续期时要原样带回。
   换个 id 续期会被拒（表现为「刷新一直失败，只能重新登录」）。
 
-#### ZCode（智谱）：内置 WebView + 自动截获回调
+#### ZCode（智谱）：CLI 授权流（2026-12-14 按 dsh-our-free-model 重写）
 
 ```text
-1. 生成 state
-2. 在 App 内置 WebView 里打开
-   https://bigmodel.cn/login?redirect=…&appId=zcode&state=…
-   其中 redirect = https://zcode.z.ai/app/oauth/login
-                     ?redirect=zcode://oauth/callback&app_version=3.14.3
-3. 登录完成后门户把浏览器送到
-   https://zcode.z.ai/app/oauth/login?…&code=…&state=…
-   （这是一个 Next.js 页面，**服务端不跳转**，靠前端 JS 再跳 zcode://）
-4. WebView 在 onPageFinished / shouldOverrideUrlLoading 里读 URL 上的 code
-5. POST https://zcode.z.ai/api/v1/oauth/token
-   {provider:"bigmodel", code, redirect_uri, state}
-   → {data:{token:<zcode JWT>, bigmodel:{access_token, refresh_token}}}
+1. 本地生成 flowSecret = randomBytes(32).toString("hex")
+2. POST https://zcode.z.ai/api/v1/oauth/cli/init
+   Authorization: Bearer <flowSecret>
+   User-Agent: ZCode/<ver> / HTTP-Referer: https://zcode.z.ai
+   X-ZCode-App-Version: <ver> / X-Platform: win32
+   body {"provider":"bigmodel"}
+   → {data:{flow_id, authorize_url, expires_at, poll_interval_sec}}
+3. App 内置 WebView 打开 authorize_url，用户在上面登录
+4. 同时后台按 poll_interval_sec 轮询
+   GET https://zcode.z.ai/api/v1/oauth/cli/poll/<flowId>
+   → status: pending / failed / ready
+     ready: data.token = zcodeJwt
+            data.bigmodel.access_token / data.zai.access_token = 第三方业务令牌
+            data.user.user_id / name / email
 ```
 
-**为什么这样就能「无须其他操作」**：之前以为「手机上没有应用接 `zcode://`，
-只能让用户把 code 粘回来」—— 那只对了一半。**我们自己的 App 可以接**：
-把登录放进内置 WebView 后，回调在 WebView 里表现为一次导航，用
-`shouldOverrideUrlLoading` 直接截住即可。
+要点：
 
-两个实现细节：
+- **`flowSecret` 不是用户凭据**，只是这轮授权会话的密钥；轮询必须用同一把，
+  否则上游认为「不是同一个授权会话」；
+- **不再需要用户粘 code**：旧实现的 `zcode://` 回调只有装了 ZCode 桌面端的
+  机器才有人接，手机上页面会停在自定义 scheme 上；
+- **`accessToken` 存第三方业务令牌，`zcodeJwt` 单独存** —— 聊天与额度用的是
+  后者，用错会稳定 401。
 
-- **不注册系统 scheme**：注册会污染系统意图，而且用户从外部浏览器登录时
-  未必回到本 App；WebView 内截获才是闭环；
-- **`onPageFinished` 里也要查一次**：那个 https 中转页服务端不跳转
-  （实测 200 + SPA HTML），code 已经挂在地址上，页面加载完就能读到。
-  只挂 `shouldOverrideUrlLoading` 有概率错过。
+#### Raccoon（商汤）：扫码登录（2026-12-14 按 dsh-our-free-model 重写）
 
-> ⚠ `code` 一次性且短时效，必须在几十秒内换 token —— 所以拿到就立刻后台发起，
-> 不能等用户再点一次。
+```text
+1. 本地生成 code = randomBytes(16).toString("hex")   ← 32 位小写 hex
+2. 二维码内容 = https://xiaohuanxiong.com/login/mp?code=<code>&appname=商汤小浣熊官网
+3. 轮询 POST https://xiaohuanxiong.com/api/web/auth/v1/login_with_qrcode_code
+   body {"qrcode_code": "<code>"}
+   → {code:0, data:{status: pending / logging / canceled / success,
+                    access_token, refresh_token, expired_at}}
+```
 
-#### Raccoon（商汤）：WebView 内网页登录
+要点：
 
-见上文 4a / 4b（为什么不走原生表单、token 怎么取）。
-
-> 曾尝试过它的**扫码登录**（`POST /api/iam/v1/auth/mp/qrcode` 建码 → 画二维码 → 轮询），
-> 建码与轮询接口都是通的，但二维码里的落地页 `/login/mp` **对所有 UA 都返回 404**，
-> 手机扫完只得到一张错误页 —— 因此该方案已放弃。它的建码接口本身仍然可用
-> （抓包确认网页端就是这么做的），只是那个落地页当前不可达。
+- **`appname` 是「商汤小浣熊官网」**（带「官网」两个字），且**不带 `source` 参数**
+  —— 这两个字符决定落到哪个前端应用标识上；
+- **code 在本地生成**，不向 `/api/iam/v1/auth/mp/qrcode` 申请（旧实现的建码
+  接口已不再使用）；
+- 轮询期间任何网络/解析失败都当 `pending`（与插件一致），靠 5 分钟总超时兜底。
 
 #### 华为 CodeArts：DPoP + STS 换临时凭据
 
@@ -445,8 +465,26 @@ WebView 导航到假回调    → 截获 code，页面不跳走
 2. 自动拉一次模型清单（拉不到则用内置表，并在界面标注来源）；
 3. token 快过期时**在请求路径上自动续期**（手机上后台任务会被系统压制，
    所以用「真要发请求」作为触发点最可靠），续期结果写回配置。
-   Qoder / Raccoon / CodeArts 有续期端点（CodeArts 走 STS `refresh_token`）；
-   ZCode 上游没有公开续期接口，会如实提示重新登录。
+   Qoder / Raccoon / CodeArts / MiniMax 有续期端点（CodeArts 走 STS `refresh_token`，
+   MiniMax 走 `grant_type=refresh_token`）；ZCode 上游没有公开续期接口，会如实提示重新登录。
+
+#### MiniMax Code：设备码（**没有回调**，最适合手机）
+
+它和前几个都不同 —— **不需要浏览器回到 App**：
+
+```text
+1. POST account.minimax.cn/oauth2/device/code  → device_code + user_code + verification_uri
+2. 界面把 user_code 大字显示出来，用户去授权页输进去
+3. App 每 interval 秒轮询 /oauth2/token，授权完成后拿到 access_token + refresh_token
+```
+
+好处是没有回环端口、没有自定义 scheme、不用把 code 粘回来 —— 一台手机就能走完。
+界面上登录形态是 `device`（大字显示码 + 打开授权页 + 复制码），不是 `browser`。
+
+轮询时「还没好」有**三种**形态，只认一种会误报失败：
+`{"status":"pending"}`（HTTP 200）、`{"error":"authorization_pending"}`（400）、
+`{"error":"slow_down"}`（400，且要拉长间隔）。
+
 
 ## 模型清单只显示真实可用的
 
@@ -605,18 +643,23 @@ WorkBuddy·国际版 · ccg1gcc                          [收起] [管理]
 `/llm/v2/models` 才是 404，两个路径只差一个词）。响应里每个模型带：
 
 ```json
-{"name":"sn-deepseek-v4-1-flash","description":"DeepSeek-V4.1-Flash",
- "visible":true,"billing_multiplier":0.25,"billing_effective_multiplier":0.25,
- "billing_status":"normal","params":{"context_window":1000000,"max_tokens":100000}}
+{"name":"sn-minimax-m4","description":"MiniMax-M4",
+ "visible":true,"billing_multiplier":1,"billing_effective_multiplier":0.75,
+ "billing_status":"discount","params":{"context_window":1000000,"max_tokens":262144}}
 ```
 
 - `name` 是**调用用的 id**，`description` 才是展示名（与 Qoder 一样是反的）；
 - `billing_multiplier` 是原价、`billing_effective_multiplier` 是实收；
-  两者不同就显示 `x0.2→x0.1`，`billing_status` 为 `discount` / `limited_free` 时再加备注；
+  两者不同就显示 `x1→x0.75`，`billing_status` 为 `discount` / `limited_free` 时再加备注；
 - 只看 `categories[type=="chat"]`：绘图 / 视频分类走 chat 接口必然失败。
 
-拉不到目录（账号没开通）时退回**内置表**，那 6 条同样带倍率
-（`x0` / `x0.75` / `x1` / `x0.2→x0.1` / `x0.25`），界面不会因为降级就只剩 id。
+拉不到目录（账号没开通）时退回**内置表**，2026-12-17 按实时目录核对后为
+**9 条**（chat 类 12 条中 `visible:true` 的 9 条）：`sn-sensenova-6-9-flash`、
+`sn-sensenova-6-8-flash-lite`、`sn-qwen4-max`、`sn-minimax-m4`、`sn-glm-5-4`、
+`sn-kimi-k3-1-pro`、`sn-glm-5-3-flash`、`sn-deepseek-v4-1-flash-1017`、
+`sn-deepseek-v4-1-flash-1214`；全部支持图片并带当前倍率
+（`x0`（免费）/ `x0.75` / `x1→x0.75` / `x1` / `x0.2` / `x0.5→x0.25` / `x0.5→x0.45`），
+界面不会因为降级就只剩 id。
 
 实测（2026-11-04，真实账号刷新后）：国际版 21 个模型**全部**带倍率，
 `gpt-6-astra` 是 `x6.67`、`gpt-6-luna` 是 `x0.07`、`hy4free` / `hy3` 促销期内是 `x0`
@@ -696,11 +739,101 @@ API Key   ：（App 首页显示的 Key，首次启动生成后固定）
 |---|---|---|
 | WorkBuddy 国际版 | `https://www.workbuddy.ai/v2/chat/completions` | **必须**带 `X-Conversation-{ID,Message-ID,Request-ID}`，否则 `11128 request illegal` |
 | WorkBuddy 国内版 | `https://www.codebuddy.cn/v2/chat/completions` | 同上（不带也能过，但带上吃会话缓存） |
-| Qoder / 中国版 | `…/model/v1/chat/completions` | 普通 `Bearer dt-` 即可（**不需要** COSY 签名）；目录声明 17 个，实测只有 6 个 id 能用 |
+| Qoder / 中国版 | `…/algo/api/v2/service/pro/sse/agent_chat_generation?…&Encode=1` | **cosy 加签**（body 要做自定义 base64 重排）+ 一组 `cosy-*` 头；身份里必须是 jobToken 换来的 `jt-…`，见下方专节 |
 | ZCode | `https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages` | **Anthropic 协议**，要转换；鉴权用 `zcodeJwt` 不是 `accessToken` |
+| MiniMax Code | `https://agent.minimax.cn/mavis/api/v1/llm/v1/messages` | **Anthropic 协议**，要转换；`Bearer <OAuth access_token>`；帧类型以 `data.type` 为准 |
 | Raccoon | `https://xiaohuanxiong.com/api/web/llm/v2/chat/completions` | `X-Org-Code`（个人账号空串也要发）+ `X-Raccoon-Language: zh` |
 | 华为 CodeArts | `…/api/v2/chat/completions` | 华为云 SDK-HMAC-SHA256 签名 + `x-auth-token` |
 | 代理渠道 | 用户填的 `/v1` | 只需 `Authorization: Bearer <key>` |
+
+### MiniMax Code（2026-12-05 新增）
+
+第七个登录型渠道。它和 ZCode **同型但不同细节** —— 都是 Anthropic Messages 协议，
+但三处差异足以让「照抄 ZCode」的实现在**不报错的前提下**出错。
+
+#### 端点与凭据
+
+```text
+设备码授权（RFC 8628）
+POST https://account.minimax.cn/oauth2/device/code    （form-urlencoded）
+  client_id=mcode-public & scope=agent.default & audience=agent-backend
+  & code_challenge=<S256> & code_challenge_method=S256
+→ {device_code, user_code, verification_uri, verification_uri_complete,
+   expires_in, interval}
+
+轮询换令牌
+POST https://account.minimax.cn/oauth2/token           （form-urlencoded）
+  grant_type=urn:ietf:params:oauth:grant-type:device_code
+  & device_code=… & client_id=… & code_verifier=…
+→ {access_token, refresh_token, token_type:"Bearer", expires_in, scope}
+```
+
+**为什么这个流程特别适合手机**：它没有回调 —— 不需要回环端口、不需要自定义
+scheme、不需要把 code 粘回来。用户只要把 `user_code` 输进授权页即可。
+所以界面上的登录形态是 `device`（大字显示码 + 打开授权页），不是 `browser`。
+
+三个必须照抄的细节：
+
+| 细节 | 不对会怎样 |
+|---|---|
+| 请求体是 **form-urlencoded**，不是 JSON | 回 400，且文案里不说「content-type 不对」，看着像 `client_id` 写错 |
+| `scope` + `audience` 必须一起带 | 换到的令牌 scope 不含 `agent.default`，聊天被拒 |
+| 轮询时「还没好」有三种形态 | 只认一种会误报失败：`{"status":"pending"}`（200）、`{"error":"authorization_pending"}`（400）、`{"error":"slow_down"}`（400，需拉长间隔） |
+
+#### 协议转换（`MinimaxBridge`）
+
+```text
+POST https://agent.minimax.cn/mavis/api/v1/llm/v1/messages
+Authorization: Bearer <access_token>
+Accept: text/event-stream
+
+→ event: content_block_delta
+  data: {"type":"content_block_delta","index":0,
+         "delta":{"type":"text_delta","text":"你"}}
+```
+
+四处与 ZCode 实质不同（照抄会静默出错，不是报错）：
+
+| 差异 | 照抄 ZCode 的后果 |
+|---|---|
+| 帧类型判定：**以 `data.type` 为准**，`event:` 只兜底 | ZCode 只看 `event:`，而 MiniMax 的 `event:` 可能为空 → **漏帧**，表现为「有输出但内容少一半」 |
+| 思考块类型是 `thinking`，增量键也是 `thinking` | 按 `text` 读会把思考内容全丢 |
+| 思考形态按模型**三分**（见下表），传错会被 400 或静默失效 | 见下表 |
+| `tool` 角色上游不认，要变成 **user 消息**里的 `tool_result` 块 | tool 历史整轮 400 |
+
+#### 思考形态：按模型分三种，传错会硬拒
+
+| 模型 | 形态 | 传 `disabled` 的结果 |
+|---|---|---|
+| `MiniMax-M3.1-*` | `forced_on` | **400** `requires adaptive thinking`（硬拒） |
+| `MiniMax-M3` | `switchable` | 0 思考块（可以真的关掉） |
+| `MiniMax-M4` / `DeepSeek-Flash` | `forced_on` | 只发 `adaptive`（代码不发送 `disabled`） |
+| `MiniMax-M2.7*`（旧型号） | `forced_on` | **静默忽略** —— 不报错，但思考照旧 |
+
+所以实现上：M3.1 系以及当前清单里的 M4 / DeepSeek-Flash 一律发
+`thinking:{type:"adaptive"}`（**即使客户端要 none**）；M3 尊重客户端。
+旧 M2.7 系（已不在当前内置清单，仅保留兼容识别）才**不发 `thinking` 字段** ——
+发了也只是制造「以为关掉了、其实没关」的错觉。
+
+#### 内置模型表
+
+| id | 上下文 | 输出 | 图片 | 思考 |
+|---|---|---|---|---|
+| `MiniMax-M3` | 1M | 128K | ✓ | switchable（开关两态） |
+| `MiniMax-M3.1-Flash` | 1M | 128K | ✓ | forced_on（6 档：default/low/medium/high/xhigh/max，默认 default） |
+| `MiniMax-M4` | 1M | 128K | ✓ | forced_on（6 档：low/medium/high/xhigh/max/default，默认 default） |
+| `DeepSeek-Flash`（展示名 `DeepSeek-Flash-1214`） | 1M | 128K | ✓ | forced_on（6 档，默认 default） |
+
+> 2026-12-16 按 MiniMax Code 当前目录同步：只有
+> `MiniMax-M3` / `MiniMax-M3.1-Flash` / `MiniMax-M4` / `DeepSeek-Flash` 四个。
+> 旧的 `MiniMax-M3.1-Flash-Preview`、`MiniMax-M2.7-highspeed`、`MiniMax-M2.7`
+> 已从内置清单移除（`MiniMax-M2.7` 的兼容识别仍保留）。
+
+有真实目录端点（`GET /mavis/api/v1/models?region=cn&buildEnv=prod`），
+「刷新模型」优先打它；拉不到才退回这张表并**写明来源**。
+窗口取 `context_window_options` 的**最大值**，取不到就填 0（显示「未知」），
+不编造数字。
+
 
 ### ZCode：OpenAI ⇄ Anthropic 双向转换
 
@@ -763,8 +896,8 @@ SERVER 502 {"message":"无法连接上游 ：no protocol: /chat/completions","ty
 |---|---|
 | WorkBuddy AI（国际版） | `https://www.workbuddy.ai/v2` |
 | WorkBuddy（国内版） | `https://www.codebuddy.cn/v2` |
-| Qoder | `https://api2-v2.qoder.sh/model/v1` |
-| Qoder（中国版） | `https://gateway.qoder.com.cn/model/v1` |
+| Qoder | `https://api2.qoder.sh`（加密推理根地址，2026-12-14 按插件对齐） |
+| Qoder（中国版） | `https://gateway.qoder.com.cn` |
 | ZCode | `https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1` |
 | Raccoon | `https://xiaohuanxiong.com/api/web/llm/v2` |
 | 华为 CodeArts | `https://snap-access.cn-north-4.myhuaweicloud.com/api/v2` |
@@ -772,33 +905,123 @@ SERVER 502 {"message":"无法连接上游 ：no protocol: /chat/completions","ty
 > 这一轮已确认**国内版与国际版都通了**：同一份发头逻辑真实调用，
 > 两边都是 200 + SSE 出字（国际版的关键是补三个 `X-Conversation-*`，见上文）。
 
-### Qoder：不需要 WASM，但只有 6 个模型能用
+### Qoder：反代为什么曾经整条不通（2026-12-05 定位并修复）
 
-**先纠正一个错误结论。** 之前的版本判定「Qoder 必须 WASM 生成 COSY 签名，
-否则 401」，于是聊天整条被放弃。实测（2026-11-04，真实 `dt-` token）证明
-**普通 `Bearer <access_token>` 就能调通**：
+> ⚠ 本节是**新版**结论。下面「不需要 WASM」那一节的历史证据仍然有效
+> （WASM 确实不是必需的），但它依赖的 `api2-v2.qoder.sh` 公开端点**已经下线**，
+> 所以当时的「6 个模型 / 普通 Bearer 就能调通」都已不成立。
 
-```text
-POST https://api2-v2.qoder.sh/model/v1/chat/completions
-Authorization: Bearer dt-…
-→ HTTP 200 + 标准 OpenAI SSE
-```
+症状：凭据是好的、登录状态也正常，但**一聊天就失败**。之前一直归因于
+「模型不可用 / 套餐挡死 / 签名算法不对」，实际是**三层原因叠在一起**，
+任何一层单独存在都足以让反代不通，而三层同时存在时每一层都被下一层掩盖。
 
-之前 401 的真因是**拿错了凭据**：`.qoder-accounts.*.json` 里存的是 `pt-`（个人
-访问令牌，未激活时回 `token is not active`），而 chat 要的是登录后拿到的
-`dt-` 令牌。`Cosy-ClientType` 也不是必需的 —— 带不带都 200。
+#### 第一层：默认基址指向了一个**已经不存在的域名**
 
-**第二个坑：模型 id 大量不可用。** 目录里声明过 17 个，逐个打这个端点只有 6 个 200：
+老版本把 `https://api2-v2.qoder.sh/model/v1` 写进国际版渠道的 `baseUrl`。
+2026-12-05 复核：
 
 ```text
-200 : ultimate, qmodel, kmodel, gmodel, dmodel, mmodel
-400 : cmodel, smodel, qmodel_38max, qfmodel, qmodel_latest,
-      kmodel_latest, gfmodel, dfmodel      ← Unsupported model
-429 : auto, efficient                      ← All backends failed（后端不可用）
+Resolve-DnsName api2-v2.qoder.sh  →  DNS name does not exist   （NXDOMAIN）
+Resolve-DnsName api1.qoder.sh     →  8.223.7.120, 8.212.120.142
+Resolve-DnsName api2.qoder.sh     →  8.223.13.163, 47.57.188.188
 ```
 
-所以内置表从 17 条缩到 6 条（`qoderAllSpecs()` 里保留全量备查）。界面若列 17 个，
-用户点一个失败一个 —— 这才是「Qoder 用不了」的真实体感。
+而 `baseUrl` 是**落库**的 —— 升级 App 也不会自动变。于是老用户的每条聊天请求
+都发往一个解析不出来的域名，TCP 都建不起来。
+
+修法有两处，缺一不可：
+1. `chatBaseFor()` 改指合法网关。**2026-12-14 按 dsh-our-free-model 定为
+   `https://api2.qoder.sh`**（插件 `QODER.encryptedInferBase`）。中间的
+   `api1.qoder.sh` 是当时为绕开「api2 恒回 NGHTTP2_INTERNAL_ERROR」选的替代地址
+   （插件注释也记着同一现象），按「全部按插件规格」的决定已改回插件值；
+2. `Channel.fromJson()` 读出旧值时**自动纠正**（`isRetiredQoderBase`），
+   否则存量渠道仍然带着死域名，要用户手动重登才好。
+
+#### 第二层（致命）：`security_oauth_token` 里放错了令牌类型
+
+cosy 的 Bearer 载荷里带一段**加密的身份 JSON**，其中
+`security_oauth_token` 必须是 jobToken 交换产出的 `jt-…` 令牌。
+老版本直接把用户粘贴的 PAT（`pt-…`）塞进去。实测对照（真实 PAT，同一账号）：
+
+```text
+security_oauth_token = PAT(pt-…)   → {"code":"105","message":"Login expired"}
+security_oauth_token = jt-…        → 正常受理（返回 10605 排队等业务码）
+签名故意写错                        → {"code":"101","message":"Signature invalid"}
+```
+
+三行对照把问题钉死了：**签名一直是对的**（错的签名会被单独拦成 101），
+是身份里的令牌类型让上游判成「登录态过期」。而 105 既不是 401 也不是风控码，
+网关原来把它当普通业务拒绝透传出去 —— 用户看到的就是「反代不通」。
+
+修法：新增 `QoderCosy.exchangeJobToken()`，每次聊天前先换 jobToken
+（结果缓存在渠道上，距过期不足 5 分钟才重换）：
+
+```text
+POST {gateway}/algo/api/v3/user/jobToken?Encode=1
+  date: <RFC1123>        signature: md5("cosy&<secret>&<date>")
+  body: cosyEncode({"payload":"{\"personalToken\":\"pt-…\"}","encodeVersion":"1"})
+→ {"id","name","securityOauthToken","refreshToken","expireTime","userType"}
+```
+
+> 注意这里有**两套签名族**，混用是另一个隐蔽坑：
+> jobToken 交换用 `date` + `signature` 头（且 `date` 是 **RFC1123**）；
+> chat / models 用 `Authorization: Bearer COSY.…`（且 `cosy-date` 是 **Unix 秒**）。
+
+#### 第三层：`cosy-date` 用了错的格式，`cosy-clienttype` / `cosy-version` 是旧身份
+
+| 字段 | 原来 | 现在 | 为什么 |
+|---|---|---|---|
+| `cosy-date` | RFC1123 | **Unix 秒** | Bearer 签名族要 Unix 秒。两者混用时签名**自身是自洽的**（服务端按你给的值重算），所以会出现「验签能过、时间窗口校验把请求当畸形」——最难查的一类 |
+| `cosy-clienttype` | `10`（插件版） | **`5`**（CLI） | 2026-12-14 按 dsh-our-free-model 的 `qoder-wasm.ts` 统一：插件声明的就是 CLI 身份。`cosy-clienttype` 与 `cosy-business-product` 必须成对 |
+| `cosy-version` | `1.1.69` | **`1.1.49`** | 与 `cosyVersion` 载荷字段同值，插件用的是 `1.1.49` |
+| 进 bearer 载荷的 `cosyVersion` | `0.1.43` | **`1.1.49`** | 与上面一致；旧值 `0.1.43` 是另一套（浏览器插件）身份 |
+| `cosy-business-product` | `ide` | **`cli`** | 插件 `clientMetadata.business_product` 是 `cli` |
+| `cosy-machinetoken` | 曾误写成 `machineId`，后又改成 sha512 派生 | **就是 `machineId`**（2026-12-15 真实 WASM 复核） | 用 dsh-our-free-model 的 `qoder-auth-wasm.wasm` 实跑 `prepareInfer`：`Cosy-MachineToken` 与传入的 `machineId` 完全相同，没有第二个派生值 |
+| `cosy-machinetype` | `"5"`（或误用 md5 值） | **恒 `"5"`**（2026-12-15 真实 WASM 复核） | WASM 输出固定 5，与指纹无关；旧实现发 `fingerprint[1]` 是自造字段值 |
+| `User-Agent` | `qoder/1.0.0` | **`Go-http-client/2.0`** | 与 COSY 协议头是一套身份；UA 说网页版、协议头说 CLI，本身就是一条可挑出来的特征 |
+| `cosy-data-policy` / `login-version` | 没发 | **`disagree`** / `v2` | 插件 `dataPolicyAgreed` 默认 false，WASM 输出 `disagree`；旧实现写 `agree` 与官方不一致 |
+| `Cache-Control` | 没发 | `no-cache` | 与官方客户端一致 |
+
+#### 第四层（2026-12-16 更新）：内置清单按插件 3.1.0 的 fallbackModels 分区域
+
+插件从 3.0.5 升到 **3.1.0** 后，`QODER_FALLBACK_MODELS` 与
+`QODER_CN_FALLBACK_MODELS` 变成两张不同的表；APK 已逐项同步：
+
+- **国际版 17 条**（顺序原样）：
+  `auto, ultimate, performance, efficient, smodel, cmodel, qmodel_38max, qfmodel,
+  qmodel_latest, qmodel, kmodel_latest, kmodel, gmodel, gfmodel, dmodel, dfmodel, mmodel`
+- **中国版 14 条**：
+  `auto, qmodel_38max, qfmodel, qmodel_latest, qmodel, q37fmodel, dmodel, dfmodel,
+  gmodel, gfmodel, gm51model, kmodel_latest, kmodel, mmodel`
+
+重要差异：
+
+- `performance`、`qmodel` 回到国际版清单；`fast` / `jmodel` / `gmodel_latest` /
+  `mmodel_latest` 不再属于内置清单（此前 2026-12-05 从实时目录实测到的 19 条
+  已经被插件的新 fallbackModels 取代）；
+- 中国版恢复了区域独有 key `q37fmodel`（Qwen3.7-Flash）与 `gm51model`（GLM-5.2），
+  不含 `ultimate` / `performance` / `efficient` / `smodel` / `cmodel`；
+- **`mmodel` 在两地不是同一个模型**：国际版是 `MiniMax-M3`（1M，支持图片），
+  中国版是 `MiniMax-M2.7`（200K，不支持图片）；
+- 内置规格补上插件声明的 `defaultEffort`（如 ultimate=`high`、performance=`medium`、
+  qmodel_38max 国际版=`xhigh`/中国版=`medium`、kmodel/gmodel/dmodel 等=`max`）。
+
+> 插件侧确实有 `GET /algo/api/v2/model/list`（WASM 用 `prepareAuthRequest` 签名，
+> 响应按 `root.chat[]` 解析，每项 `key` 是调用 id、`display_name` 是展示名）。
+> **APK 仍未接这条目录**（`LoginProviders.hasLiveModelCatalog(QODER)` 保持 false，
+> `fetchModels` 继续直接拒绝）；刷新模型只写内置 17/14 条 + 规格，
+> **不再逐个模型发推理探测**（见下面「第七批」）。`10605 / RESOURCE_LIMIT` 仍然是
+> **排队码**，不是「需要订阅」——详见下面「繁忙 vs 需订阅」那一段。
+
+### 一个被纠正的历史结论
+
+**「Qoder 不需要 WASM」这条仍然成立。** 之前的版本判定「必须 WASM 生成
+COSY 签名，否则 401」，后来的实测（真实凭据）证明不走 WASM 也能调通。
+
+但当时那个实验用的是 `api2-v2.qoder.sh/model/v1` 这个**公开端点**，
+它现在已下线（见上一节），所以「普通 `Bearer <token>` 打这个端点就能 200」
+这一条**不再可作为实现依据** —— 现在的合法路径只有 cosy 加密推理端点。
+保留这段是因为其中「401 的真因是拿错了凭据」的经验仍然有效。
 
 **第三个坑：错误藏在 SSE 里。** 不支持的模型回的是 **HTTP 200**，响应体却是：
 
@@ -830,8 +1053,8 @@ data: {"code":"invalid_model_error","message":"Unsupported model \"cmodel\""}
 | 渠道 | 行为 | 界面提示 |
 |---|---|---|
 | WorkBuddy 两区域 | 先拉 scoped 端点，失败退 `/v3/config`，**含上游规格** | `已从上游刷新 21 个模型（含 23 条规格）` |
-| 华为 CodeArts | 签名 GET `/v1/model/builtin`；拉不到（凭据过期）退内置 9 条 | `已从华为云刷新 N 个模型` / `没有取到华为云清单（临时凭据可能已过期），已用内置清单（9 个）` |
-| Qoder / Qoder 中国版 | 不发请求，用**真实模型表**（17 条，带规格） | `已用内置清单（17 个，含真实规格，未与账号权限核对）` |
+| 华为 CodeArts | 签名 GET `/v1/model/builtin`；拉不到（凭据过期）退内置 9 条（2026-12-16 按上游实时目录更新） | `已从华为云刷新 N 个模型` / `没有取到华为云清单（临时凭据可能已过期），已用内置清单（9 个）` |
+| Qoder / Qoder 中国版 | 不发请求，用**插件 3.1.0 fallbackModels 内置表**（国际版 17 / 中国版 14，带规格）；**不再逐个模型发推理探测** | `该渠道没有模型目录接口，已用内置清单（17 个 / 14 个）；为降低风控概率，刷新时不再逐个模型发推理探测，含真实规格，未与账号权限核对）` |
 | ZCode / Raccoon | 不发请求，用内置表 | `已用内置清单（N 个）` |
 
 ### 上游规格：从 `data.models[]` 直接取
@@ -849,31 +1072,53 @@ data: {"code":"invalid_model_error","message":"Unsupported model \"cmodel\""}
 
 ### Qoder 的真实模型名
 
-Qoder **没有模型目录端点**（实测：同一 token 调 `/sash/api/v1/me/campaigns`
-与 `/sash/api/v2/me/usage` 都 200，而 `/sash/api/v1/me/models`、
-`/sash/api/v2/models` 等全 404 —— 说明接口不存在，不是权限问题）。
+旧结论「Qoder 没有模型目录端点」只对 `/sash/api/...` 那组接口成立；
+插件实际用的是 cosy 网关的 `GET /algo/api/v2/model/list`（Bearer COSY 签名，
+响应 `root.chat[]`，每项 `key` 是调用 id、`display_name` 是展示名）。
+APK 当前**尚未接**这条目录（`hasLiveModelCatalog(QODER)` 仍为 false），
+内置规格按插件 3.1.0 的 fallbackModels 分区域（国际版 17 / 中国版 14）；
+刷新只是本地写表，**0 网络请求**。
 
-所以内置了 17 条真实规格，数据来自 `$DSH_HOME/.qoder-catalog.qoder.json`：
+**国际版（17 条）**：
 
-| id（调用用） | 真实名 | 上下文 | 推理档位 |
+| id（调用用） | 真实名 | 上下文 | 推理档位（默认） |
 |---|---|---|---|
 | `auto` | Auto | 200K | — |
-| `ultimate` | Ultimate | 1M | xhigh/high/low/max/medium |
-| `performance` | Performance | 1M | xhigh/high/low/max/medium |
-| `efficient` | Efficient | 200K | — |
-| `smodel` | Sonus | 180K | xhigh/high/low/max/medium |
-| `cmodel` | Cantus | 180K | xhigh/high/low/max/medium |
-| `qmodel_38max` | Qwen3.8-Max | 180K | xhigh/low/medium |
-| `qfmodel` | Qwen3.8-Flash | 180K | xhigh/low/medium（免费） |
+| `ultimate` | Ultimate | 1M | xhigh/high/low/max/medium（high） |
+| `performance` | Performance | 1M | xhigh/high/low/max/medium（medium） |
+| `efficient` | Efficient | 1M | — |
+| `smodel` | Sonus | 1M | xhigh/high/low/max/medium（high） |
+| `cmodel` | Cantus | 1M | xhigh/high/low/max/medium（high） |
+| `qmodel_38max` | Qwen3.8-Max | 1M | xhigh/low/medium（xhigh，免费） |
+| `qfmodel` | Qwen3.8-Flash | 1M | xhigh/low/medium（medium，免费） |
 | `qmodel_latest` | Qwen3.7-Max | 1M | — |
 | `qmodel` | Qwen3.7-Plus | 1M | — |
-| `kmodel_latest` | Kimi-K3 | 180K | high/low/max |
-| `kmodel` | Kimi-K2.8-Preview | 200K | high/low/max |
-| `gmodel` | GLM-5.3 | 180K | high/low/max |
-| `gfmodel` | GLM-5.3-Flash | 1M | high/max |
-| `dmodel` | DeepSeek-V4-Pro | 1M | high/max |
-| `dfmodel` | DeepSeek-Flash | 1M | high/max/low |
-| `mmodel` | MiniMax-M3 | 180K | — |
+| `kmodel_latest` | Kimi-K3 | 1M | high/low/max（max） |
+| `kmodel` | Kimi-K2.8-Preview | 1M | high/low/max（max） |
+| `gmodel` | GLM-5.3 | 1M | high/low/max（max） |
+| `gfmodel` | GLM-5.3-Flash | 1M | high/max（max） |
+| `dmodel` | DeepSeek-V4-Pro | 1M | high/max（max） |
+| `dfmodel` | DeepSeek-Flash | 1M | high/max/low（max） |
+| `mmodel` | MiniMax-M3 | 1M | — |
+
+**中国版（14 条）**：
+
+| id（调用用） | 真实名 | 上下文 | 推理档位（默认） |
+|---|---|---|---|
+| `auto` | Auto | 200K | — |
+| `qmodel_38max` | Qwen3.8-Max | 1M | xhigh/low/medium（medium，免费） |
+| `qfmodel` | Qwen3.8-Flash | 1M | xhigh/low/medium（medium，免费） |
+| `qmodel_latest` | Qwen3.7-Max | 1M | — |
+| `qmodel` | Qwen3.7-Plus | 1M | — |
+| `q37fmodel` | Qwen3.7-Flash | 1M | — |
+| `dmodel` | DeepSeek-V4-Pro | 1M | high/max（max） |
+| `dfmodel` | DeepSeek-Flash | 1M | high/max/low（max） |
+| `gmodel` | GLM-5.3 | 1M | high/low/max（max） |
+| `gfmodel` | GLM-5.3-Flash | 1M | high/max（max） |
+| `gm51model` | GLM-5.2 | 1M | high/max（max） |
+| `kmodel_latest` | Kimi-K3 | 1M | high/low/max（max） |
+| `kmodel` | Kimi-K2.8-Preview | 1M | high/low/max（max） |
+| `mmodel` | MiniMax-M2.7 | 200K | —（不支持图片） |
 
 > ⚠ 注意 Qoder 的目录里 `key` 才是调用用的 id，`id` 是**展示名**，两者是反的。
 
@@ -944,14 +1189,14 @@ Qoder **没有模型目录端点**（实测：同一 token 调 `/sash/api/v1/me/
 |---|---|---|
 | 看不到有多少免费额度 | 查的是 `billing/current`（订阅方案），免费桶实际在 `billing/balance`。`current` 对只有 Start Plan 的账号回 `{"code":0}` 且**没有 data**，于是永远算出「还剩 0」 | 改查 `balance`。**只认 `balances[]`**，见下方「5 亿显示成 10 亿」 |
 | 无法领取额度 | preview 的字段是 `data.previews[]`，老代码读 `data.plans[]` → 永远解析出空列表 → 一键签到**静默什么都不做**，界面还显示「当前没有可领额度」 | 读 `previews[]`，并兼容旧字段 |
-| 无法使用（聊天被拒） | ① 客户端身份头不全：缺 `X-Device-Mid`、`X-ZCode-Agent`、`X-Os-Category` 等，被判「非官方客户端」；② **设备号每请求随机** → 同一个令牌不断换设备 → 上游回 `3012 unusual activity`（风控） | 统一走 `ZcodeIdentity`；设备号按渠道落盘、不再随机 |
+| 无法使用（聊天被拒） | ① 客户端身份头不全：缺 `X-Device-Mid`、`X-Os-Category` 等，被判「非官方客户端」；② **设备号每请求随机** → 同一个令牌不断换设备 → 上游回 `3012 unusual activity`（风控） | 统一走 `ZcodeIdentity`；设备号按渠道落盘、不再随机 |
 
 另外两个隐性缺陷（不修也会一直失败）：
 
-- **版本号三处不一致**：`3.14.3`（登录）、`3.17.2`（额度）、线上实际 `3.18.2`。
+- **版本号三处不一致**（历史问题，已统一）：曾出现 `3.14.3` / `3.17.2` / `3.18.2` 三个值。
   领取活动有「客户端版本 ≥ 最低要求」的前置，版本低了 preview 恒空。
-  现在统一由 `ZcodeIdentity.appVersion()` 从**免鉴权**的 `client/configs` 拉取并缓存一天，
-  官方升版后不用重新发版；
+  现在**兜底常量统一为插件值 `3.14.3`**，运行期由 `ZcodeIdentity.appVersion()`
+  从**免鉴权**的 `client/configs` 拉取并缓存一天，官方升版后不用重新发版；
 - **设备标识每次随机**：上游按 `X-Device-Mid` 做风控，官方客户端首次生成后永久复用。
   现在按渠道落盘（`deviceMid`），老渠道读入时自动补一个，聊天/额度/领取复用同一个值。
 
@@ -1059,15 +1304,21 @@ Qoder **没有模型目录端点**（实测：同一 token 调 `/sash/api/v1/me/
    让人反复重新登录，而真正的原因一次都没被消除。
 
 > ⚠ 这一节曾被同一个错误污染两次：**把「provider 支持列表」当成
-> 「免费额度覆盖范围」**。`zcode-builtin-production-43.json` 里
-> `builtinModelIds` 是 `GLM-5.3-Flash / GLM-5.2 / GLM-5-Turbo`，
-> 那是「这个 provider 可能提供哪些模型」；而当前账号的免费额度只有前两项。
-> 照抄它会把用户用不了的模型摆进清单。现在改为动态读 `startPlanPreview`，
-> 离线兜底也只用那两项。
+> 「免费额度覆盖范围」**。早期把 `builtinModelIds` 直接当模型清单，而当前账号的
+> 免费额度只覆盖其中两项 —— 照抄它会把用户用不了的模型摆进清单。
+>
+> **2026-12-17 实测更新**：`client/configs` 已不再返回 `data.builtinModels`，
+> 内置目录改由 `configs.builtin_provider_config_json` 指向 CDN 模板提供
+> （当前 `zai-api.builtinModelIds = GLM-5.4 / GLM-5.3 / GLM-5.3-Flash`）；
+> 而 `startPlanPreview.entitlements` 仍只有 `GLM-5.3` / `GLM-5.3-Flash` 两项。
+> 所以 `defaultModelsFor(ZCODE)` 现在在 `builtinModels()` 为空时以插件
+> fallback 三条为底（`GLM-5.4` / `GLM-5.3-Flash` / `GLM-5.3`），再补
+> `startPlanPreview` 里可能新增的模型；若上游恢复 `data.builtinModels` 则仍优先。
 
-> 另一个同类坑：`client/configs` **不能带 `X-Platform: android-arm64`**，
-> 会返回 `400 / 3001 parameter error`（只认桌面平台或不传）。
+> 另一个同类坑：`client/configs` **不能带手机平台的 `X-Platform`**
+> （`android-arm64` 会返回 `400 / 3001 parameter error`）。
 > 症状是「模型清单为空、验证码参数读不到」，完全看不出是平台头导致的。
+> **2026-12-14 起平台统一为 `win32-x64`**，这个 400 不再触发。
 
 ---
 
@@ -1170,8 +1421,10 @@ ZCode
 | 聊天转发（含 SSE 伪成功） | `enter()`（节奏 + 并发 + 上限） | `onUpstream(status, body)` / `onSuccess` |
 | 每日签到 / 领额度 | `background()`（冷却时跳过不发） | `markFailure(结果消息)` / `onSuccess` |
 | 积分查询 | `background()` | `markFailure` / `onSuccess` |
-| 刷新模型（拉目录 / Qoder 逐个实测） | `background()` | `markFailure` / `onSuccess`（拉到实时目录） |
-| token 自动续期（登录型渠道） | 随聊天请求进入 | `markFailure` / `onSuccess` |
+| 刷新模型（拉目录 / Qoder 内置表） | 拉实时目录才走 `background()`；**Qoder 已完全不发网络请求** | `markFailure` / `onSuccess`（拉到实时目录） |
+| 查签到状态（`Checkin.status`） | `background()`（2026-12-15 新增，旧实现可绕过） | `markFailure` / `onSuccess` |
+| 多个活动 / 多个额度包逐个领取 | 每个 POST 前都过 `background()` | 遇到风控/限流立即停 |
+| token 自动续期（登录型渠道） | `background()`（2026-12-15 新增，冷却/暂停时不续期） | `markFailure` / `onSuccess` |
 
 回报走的是同一套 `classify`：错误在各模块里已被包装成一句人话
 （如「凭据无效或已过期（HTTP 401）」「HTTP 429：请求过于频繁」），
@@ -1194,6 +1447,80 @@ ZCode
   按渠道明细（每行：名称 + 操作在第一行，状态胶囊 + 生效档位胶囊在第二行，
   再下面是节奏 / 并发 / 今日计数与最近一次风控原因）、最近风控事件（跨重启保留）；
 - 点渠道行弹出单渠道设置：单独调档、每日上限、暂停 / 恢复。
+
+## 指纹伪装（`Fingerprint`）：每个渠道都像它自己的官方客户端
+
+上游判定「这是不是官方客户端」从来不看单个 `User-Agent`，而是看**一整组头之间
+是否自洽**。所以这里的做法不是「多贴几个头」，而是三条：
+
+1. **每个渠道一套画像**（`Fingerprint.Profile`）：声明它是哪个客户端、什么平台、
+   什么语言、什么版本；
+2. **只补该画像本来就有、而我们漏了的头**，绝不改写上游契约要求的既有值
+   （`Accept: text/event-stream`、`X-Domain`、`cosy-*`、`X-Device-Mid`、
+   `X-IDE-Version` 这些一个字节都不动）；
+3. **补齐后做一致性自检**（`Fingerprint.lint`）：版本号与 UA 是否对得上、
+   CLI 族里是否混进了浏览器头、平台声明是否自相矛盾。自检结果同时给界面显示
+   和离线验证断言 —— 「伪装」如果不可验证，就只是自我感觉良好。
+
+### 七个渠道的画像
+
+| 渠道 | 画像族 | 声称的平台 | 补什么 | 为什么 |
+|---|---|---|---|---|
+| WorkBuddy 国际版 | Electron 桌面 CLI | `win32-x64` | `Accept-Language: en-US…`、`X-Requested-With`、`Origin`/`Referer: workbuddy.ai` | Electron 进程发出的请求**确实**带这几个头（参考实现 `legacyCommonHeaders`），补它是「补上本来就有的」，不是装浏览器 |
+| WorkBuddy 国内版 | Electron 桌面 CLI | `win32-x64` | 同上，但语言 `zh-CN`、来源 `codebuddy.cn` | 两区域的来源与语言不同，合并会让一边显得像另一边 |
+| Qoder / 中国版 | Go CLI | `darwin-arm64` | **什么都不补** | `Go-http-client/2.0` 只发 UA；多一个 `Accept-Language` 就立刻与 UA 矛盾。这一族的正确伪装是**保持沉默** |
+| ZCode | 桌面客户端 | `win32-x64` | **什么都不补** | 身份套装（`X-Device-Mid` / `X-ZCode-App-Version` / `X-Client-Language` / `X-Os-Category` / `HTTP-Referer`）已由 `ZcodeIdentity` 发全；插件 `buildZcodeHeaders` 里**没有** `Accept-Language` |
+| Raccoon | 桌面客户端 | `desktop-windows` | **什么都不补** | 插件两套头（`raccoonHeaders()` 与聊天的 `headers()`）都没有 `Accept-Language` / `X-Requested-With` / `Origin` / `Referer` |
+| 华为 CodeArts | Web IDE | `win32-x64` | `Accept-Language: zh-cn` | 华为云签名头全在受保护名单里，**一个都不动** |
+| MiniMax Code | Go CLI | `darwin-arm64` | **什么都不补** | 同 Qoder |
+| 自填 API Key | 产品自有标识 | 运行真值 | `User-Agent: MobileModelHub/1.0 (…)`、`Accept-Language` | 这类上游连 UA 都不看（curl 都能调），冒充不存在的 SDK 版本只会多一处「声称与实际不符」。但裸的 `Java/25.x` 是所有 UA 里最典型的「脚本客户端」特征，换成产品名是净收益 |
+
+`User-Agent` 一律取各渠道 `LoginProviders.Spec` 里已有的官方值（**单一来源**），
+不再新增第二个字面量 —— 本项目 README 记过「UA 说 5.8.3、头说别的」那次漂移。
+
+### 两条刻意**不做**的「伪装」
+
+这两条都是权衡过的：做了收益为负，或者会盖过实测事实。
+
+1. **不谎报版本号**。`X-Stainless-Runtime-Version` 这类头若填一个和真实运行时
+   不符的值，就新增了一处「声称与实际不符」。一律取真值（`java.version`、
+   `os.arch`），Android 上 `java.version` 是 `"0"`（没意义）时退回内核
+   `os.version` —— 那是设备真在跑的东西。**编造运行时会直接与其它头对不上。**
+2. **不给代理型渠道冒充 OpenAI SDK**。理由见上表。
+
+> ⚠ 之前这里还有第三条「不改 ZCode 的 `X-Platform: android-arm64`，实测通过优先于
+> 理论上的更像」。**2026-12-14 已废止**：用户明确决定「全部按插件规格」，
+> ZCode 的平台/系统类别统一为插件值 `win32-x64` / `windows`。
+> 记在这里免得将来又有人把它改回 android 并以为那是「实测过的更稳方案」。
+
+### 只补不改：哪些头一个字节都不动
+
+`Fingerprint.NEVER_TOUCH` 是一份显式名单，`apply()` 里「已有非空值一律跳过」。
+名单上每一个都是「改了会坏」而不只是「改了不好看」：
+
+- `Accept` —— 流式判定靠它（`text/event-stream`），动了就变成「上游回了完整
+  JSON 而客户端在等 SSE」；
+- `Content-Type` / `Content-Length` / `Transfer-Encoding` —— 传输层；
+- `Authorization` 与各类 token 头 —— 凭据不是指纹；
+- `X-Domain` / `X-Product` / `X-IDE-Version` / 身份三态头 / 会话三元组 ——
+  WorkBuddy 的 `11128` 就是靠这几个头过的；
+- `cosy-*` / `signature` / `date` / `appcode` —— Qoder 的签名覆盖所有 header，
+  动一个签名就错；
+- `x-auth-token` / `app-id` / `x-snap-traceid` / `maas-type` —— 华为云把
+  `SignedHeaders` 全算进去；
+- **`Accept-Encoding`** —— 这一条是**正确性**问题：`HttpURLConnection` 不会替
+  我们解压响应体，声称 gzip 而真收到压缩体，上面所有 JSON 解析都会拿到一堆
+  二进制垃圾，表现为「上游 200 但解析失败」。`lint` 也会把「声称 gzip 却不解压」
+  报成 fatal。
+
+### 稳定身份：为什么必须落盘
+
+上游按「同一个令牌是否来自同一台设备」判风险。逐请求随机会让同一个账号看起来
+在每台设备上各出现一次 —— 这正是 ZCode `3012 unusual activity` 的触发条件，
+本项目为这个坑付过一次代价（见 `Channel.deviceMid` 的注释）。
+
+所以 `Fingerprint.stable(channel, kind)` 派生出来的值（`install` / `session` /
+`uabuild`）**同一渠道永远同一个**，存进 `Channel.fp` 并随渠道一起落盘。
 
 ## 转发性能：每一条请求省下来的到底是什么
 
@@ -1381,6 +1708,88 @@ CodeArts 的错误多数是 **HTTP 200 + 流内一帧** `{"error_code":"TM.00001
 比整体旧一个版本更容易被挑出来。现在 `Spec.version()` 从 UA 里解析，
 `X-IDE-Version` 直接用它的结果。
 
+### 第六批（2026-12-14）：ZCode / Qoder / Raccoon 按 `dsh-our-free-model@3.0.5` 全量对齐
+
+用户明确要求：**凡插件规格与 APK 旧实现/旧实测记录冲突，一律以插件为准**
+（不保留旧值、不折中）。三个渠道逐项对齐如下。
+
+| 渠道 | 对齐来源（插件源码段） | 关键改动 |
+|---|---|---|
+| ZCode | `zcode-identity.ts` / `zcode-login.ts` / `zcode-product.ts` | 身份改桌面（`win32-x64` / `windows` / `ZCode/3.14.3`）；去掉插件不发的 `X-ZCode-Agent` / `X-Title`；configs 带 `X-Platform`；**登录改 CLI 授权流**（`oauth/cli/init` + `poll`）；模型补 `GLM-5.4`、`GLM-5.3` 的 vision 改 false；环境段补 `Is a git repository` 并固定 win32 |
+| Qoder | `qoder-product.ts` / `qoder-wasm.ts` / `qoder-catalog.ts` / `qoder-adapter.ts` | `cosy-clienttype` 5、`business-product` cli、`cosy-version` 1.1.49；国际版基址 `api2.qoder.sh`；目录去掉 `?Encode=1`；**请求体补 `system` / `tools` / `tool_calls` / `tool_call_id`**（旧实现一律空数组）；模型表按插件重填上下文（最大档 1M）与倍率 |
+| Raccoon | `raccoon.ts` / `raccoon-product.ts` / `raccoon-adapter.ts` / `raccoon-oauth.ts` | 平台 `desktop-windows`；**聊天头只发 6 个**（版本/设备 ID 只用于积分等接口）；登录改**本地生成 code + `login_with_qrcode_code`**（`appname=商汤小浣熊官网`）；目录/积分/账号信息改插件专用头（不再混 WorkBuddy 的 `X-Domain`/`X-Product`）；2026-12-17 按实时目录更新内置模型表九条（`visible:true`）全支持图片、思考档位 `on/off` 走 `extra_body.thinking` |
+
+**① Qoder 请求体：`system` 与 `tools` 曾经整段丢失**
+
+旧 `buildQoderInferBody` 把 `system` 与 `tools` 一律写成空数组，历史消息也只取纯文本。
+后果与插件注释里记过的那次用户报障完全同型：
+
+- `system` 丢了 → 模型看不到系统提示，行为漂移；
+- `tools` 丢了 → 模型拿不到任何函数 schema，只能用正文里的 XML 文本臆造工具调用，
+  harness 认不出 → **任务终止**；
+- `tool_calls` / `tool_call_id` 丢了 → 工具轮次只剩「assistant 说了一句话」，
+  agent 会停在原地。
+
+现在按插件 `buildQoderInferPayload` 补齐：`system` 透传为 `[{type:"text",…}]`
+（并把 DSH 身份句换成中性的 `You are an AI assistant.`），`tools` 顶层原样透传，
+历史保留 `tool_calls` / `tool_call_id`。
+
+**② Raccoon：两套请求头不能混用**
+
+插件里 Raccoon 有**两套**头，用途不同：
+
+| 用途 | 头 |
+|---|---|
+| 聊天（`raccoon-adapter` 的 `headers()`） | `Accept: text/event-stream`、`Content-Type`、`Authorization`、`X-Org-Code`、`X-Raccoon-Language`、**只有 `X-Client-Platform`** |
+| 目录 / 积分 / 账号（`raccoonHeaders()`） | 上面五条 + `X-Client-Platform` + `X-Client-Version` + `X-Client-Device-ID`（有才发） |
+| 模型目录（手写） | **只有**公共五条，没有平台/版本/设备 |
+
+旧实现的目录/积分/账号请求走 WorkBuddy 的通用头（`X-Domain` / `X-Product-Code` /
+`X-Product` / `X-Enterprise-Id` …），等于「聊天像 Raccoon、目录像 WorkBuddy」。
+现在统一走 `LoginProviders.requestRaccoon(...)`，只发插件那几条。
+
+**③ 指纹画像：这三个渠道不再补任何「想象出来的头」**
+
+`Fingerprint` 之前会给 ZCode / Raccoon 补 `Accept-Language`，给 Raccoon 再补
+`X-Requested-With` / `Origin` / `Referer` —— 理由都是「Electron 客户端会带」。
+但插件里这两个渠道的头集合**一个都没有**。按「全部按插件规格」，这些补充全部移除：
+画像只负责声明「声称是哪个客户端」（平台 / UA），用于自检，不再额外改请求。
+
+### 第七批（2026-12-15）：尽量降低风控概率 —— 用真实插件 WASM 输出逐项复核
+
+本轮不再照旧文档/旧实测，而是直接加载 `dsh-our-free-model@3.0.5` 的
+`vendor/channel-pack/qoder-auth-wasm.wasm`，用 Node 跑插件自己的加载器，
+拿到 `prepareInfer` / `prepareAuthRequest` 的**真实请求头**，再逐项对到 APK。
+**无法保证不被风控**（任何客户端都无法做这种保证）；下面是能证实、能离线验证的修补。
+
+| 项 | 旧实现的问题 | 现在 |
+|---|---|---|
+| Qoder 机器身份来源 | 聊天：machineId 缺失时拿 `uid` 冒充，machineToken 取 `fingerprint(uid)[2]`、machineType 取 `fingerprint(uid)[1]`；jobToken 又按凭据另派生一套；探测再按 uid 派生一套 | **登录时渠道上的 `machineId` 是唯一来源**：缺失时按 `uid`（无 uid 时按凭据）经 `md5("machine:<seed>")` 派生并写回渠道；chat / probe / jobToken / catalog 共用同一个 |
+| `cosy-machinetoken` | sha512 派生串 | **就是 `machineId`**（WASM 实测 `prepareInfer` 输出） |
+| `cosy-machinetype` | `fingerprint[1]`（md5 前 18 位） | **恒 `"5"`**（WASM 输出，与指纹无关） |
+| `cosy-data-policy` | `agree` | **`disagree`**（插件 `dataPolicyAgreed` 默认 false，WASM 输出） |
+| 模型目录认证头 | 只有 Accept / UA / Authorization / cosy-* | 补 WASM 实测的 `Accept-Encoding: identity`、`Content-Type`、`Cosy-ClientIp: <machineId>`；去掉 UA（WASM 目录请求没有 UA）；仍**未接**目录请求入口 |
+| 刷新模型 | Qoder 每次都把全部模型**串行各打一遍真实推理**（无风控闸门、无间隔） | **彻底删除自动探测**。刷新回归纯本地内置清单（国际 17 / 中国 14）+ 规格，**0 网络请求**；真实可用性由实际聊天流量校正 |
+| Qoder 签到 / 积分 | 复用 `requestJsonWithHeaders`，会带 WorkBuddy 的 `X-Domain` / `X-Product*` / `X-No-*` | 新增 `LoginProviders.requestQoderSash()`：只发 `Accept` / `Authorization` / `Cosy-ClientType: 10` / `User-Agent: Qoder`（带 body 的 POST 才加 Content-Type）。**不加机器头**（插件只在有 `machine_token.json` 时加，Android 上没有该文件） |
+| Raccoon 请求头分层 | user_info / catalog 都带平台+版本；目录还带 Content-Type；Raccoon 带 WorkBuddy 头 | `user_info`：**Content-Type 有、平台/版本无**；目录：**都没有**；积分：平台/版本有；Device-ID 只要存在就带（与平台/版本无关）；**统一补官方 UA `Raccoon Work/1.0.35 (Windows)`** |
+| WorkBuddy 契约头 | Gateway 对所有登录渠道无条件发 `X-Domain`/`X-Product*`、`X-User-Id`/`X-No-*`/`X-Enterprise-Id`/`X-Tenant-Id`/`X-No-Department-Info` | **全部限定在 `isWorkbuddyFamily` 分支**；Raccoon / Qoder 不再带 |
+| Raccoon 流式 | 客户端要 `application/json` 就发非流式 | 官方 `buildBody` 恒 `stream:true`、`Accept: text/event-stream`；现在**强制流式**（非流式客户端由本地聚合） |
+| 续期 | 续期路径不过风控闸门 | `ensureFreshToken` / `ensureFreshCodeArts` 先 `guard.background(channel)`，冷却/暂停时跳过（避免过期 token 每请求续期再被拒） |
+| 查签到状态 | `Checkin.status()` 没有闸门（界面可绕过节奏） | `status()` 入口 + 结果回填 `markFailure` / `onSuccess` |
+| 逐个领取 | 多个活动 / 多个额度包一次性全打 | 每个 POST 前 `guard.background()`；失败按 `RiskGuard.Event.kind` 遇 `RISK` / `RATE_LIMIT` 立即停 |
+| Qoder 轮询 | 非 2xx 一直等待到 5 分钟 | 网络异常连续 5 次停止（`LoginSession.pollFailures`）；非 404 的非 2xx 直接终态失败（与插件一致，404 仍等待） |
+| Qoder 续期头 | 复用 `requestRaw`，会带 Bearer 与 spec UA | 插件 `refreshCredential` 头：`Content-Type` + `Accept: application/json` + `User-Agent: qoder/1.0.0`，**不带 Authorization**（凭据在 body 的 `refresh_token`） |
+| 指纹画像 | Raccoon `requiresClientVersion=true`（但聊天不发版本，永远误报） | 改为 `false`（只有积分接口带版本）；`extraFor` 不再给 ZCode / Qoder / Raccoon 补 `X-Request-Id` |
+
+**刻意没做 / 仍然不确定的**：
+
+- **没有**把 Qoder 聊天认证改成 WASM 风格（`info` 的加密结构与旧实现不同）——
+  旧实现此前真实凭据可通；本轮只改可证实字段，不动加密载荷；
+- **没有**接入 Qoder 目录请求（`hasLiveModelCatalog(QODER)` 保持 false）——
+  认证兼容性需要真实凭据验证，宁可不发也不乱发；
+- **没有**改 Raccoon 登录流程（仍是 WebView）；`beginRaccoon` / `pollRaccoon` 继续是死代码；
+- 这些全是**降低风控概率**的修补，不是「不会被风控」的保证；也未做真实账号联网验证。
+
 ## 流式转非流式：为什么「成功但没有动作」比报错更可怕
 
 WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `11101`。网关的做法是
@@ -1552,6 +1961,120 @@ WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `111
   CORS 预检三件套、204 不带长度、无 CL 的 POST 不挂住、请求头总量超限、
   未鉴权大体积请求立刻 401、前导空行容忍、畸形请求行 400、正常请求回归。
 
+### 第五批（2026-12-13）：先量再改 —— 热路径实测后的一轮收尾
+
+前三批把「看得见的重复解析」清得差不多了，这一批换了个办法：**先量，再决定改不改**。
+桌面 JVM 上起真实的 `Gateway.java` + 假上游，用独立进程压测，同时用 JFR 采样
+（执行栈只取网关线程，按栈上第一个 `com.wbgateway.*` 帧聚合）。量出来的结论决定取舍：
+
+| 观测 | 结论 |
+|---|---|
+| 字节中继（WorkBuddy / CodeArts / 代理型）：网关线程的 Java 代码只占每请求 CPU 的很小一部分，其余是每块一次 `read` + 一次 `write/flush` 的系统调用（桌面回环上约 45–55 µs/块） | **不改**。每块 flush 是有意的取舍（见第四批），再省 Java 侧也省不出可感知的量 |
+| 请求侧：ZCode / MiniMax 把刚序列化完的请求体整段重新解析；Qoder / CodeArts 解析了**三遍** | 改，见下表 |
+| ZCode：只要 `client/configs` 拉取失败，**每条聊天请求都先同步重拉一次** | 改，这是实测里最贵的一笔 |
+| 逐帧翻译：每个正文增量 new 四个 `JSONObject` 再整棵序列化；SSE 读取对同一段 data 编解码三遍 | 改，每帧 −40% CPU、−42% 分配 |
+| 上游连接：每条请求新建一条 TCP 连接 | **量过了，没有启用**，原因见第 4 节 |
+
+> 下面所有数字都来自桌面 JDK，**不等于手机**：Android 的 `org.json` 是另一套实现，
+> 通常更慢，所以这里的「省了多少」在手机上只会更大，但比例未必相同。
+> 分配量（KB）是精确且可复现的；耗时受 JIT 波动影响，只作量级参考。
+
+#### 1. 请求侧：每条请求最多解析一次、序列化一次
+
+| 渠道 | 原来 | 现在 | 112 KB 请求体上的实测（桌面） |
+|---|---|---|---|
+| ZCode / MiniMax | 解析 → `toString()` → **重新解析** → 转换 | 解析 → 转换 | 分配 1410 KB → **728 KB（−48%）** |
+| Qoder | `handleChat` 解析 + `extractModel` 解析 + `buildQoderInferBody` 再解析 | 解析一次，后两处读同一个对象 | 少 2 次全量解析 |
+| CodeArts | 同上，三次解析 | 解析一次；整形没改动且没有原文时才序列化一次 | 少 2 次全量解析 |
+| WorkBuddy（整形会改动时） | `handleChat` 先 `toString()`，整形后再 `toString()` | 整形完只序列化一次 | 分配 1497 KB → **910 KB（−39%）** |
+| 代理型（无整形） | 解析 + 序列化各一次 | 不变 | 不变 |
+
+做法只有一处开关：`handleChat` 不再预先 `toString()`，`payload` 传 `null`，
+由各条链路在**真正需要字符串时**才序列化。原来的字符串签名全部保留
+（离线验证与旧调用不受影响）。
+
+顺带补上第四批表里写了、代码却没做全的一处：窥探首块时每读 1 KiB 仍然
+`toByteArray()` 整段拷贝一次再扫。现在读进一块定长缓冲、只扫新读到的那一段。
+读取粒度（≤1 KiB）与停止条件都没变，所以窥探范围不变。
+
+#### 2. ZCode：配置拉取失败后，不再每条请求都同步卡一次
+
+`ZcodeIdentity.ensureConfig()` 里写着「失败也退避一天」，但跳过条件要求
+「版本号与模型表都拿到」。拉取失败时两者都是空的，于是**每一次调用都重新发请求** ——
+而聊天路径上 `headersFor()` → `appVersion()` → `ensureConfig()` 是必经之路。
+只要这个接口不通（离线、弱网、被限流、改了字段），表现就是：
+
+- 每条 ZCode 聊天请求都先同步等一次网络（最长 10 秒超时）；
+- 同时还在向这个接口一遍遍地打请求 —— 请求越多、打得越多。
+
+实测（桌面，把该地址指向不可达端口）：首字节因此多了 21–30 ms，改后 < 1 ms。
+真机上如果接口变慢，多出来的是一整个往返甚至超时。
+
+退避取一分钟而不是一天：离线打开 App 是常见情形，一天意味着接下来 24 小时
+都钉在兜底版本上（领取活动有「客户端版本 ≥ 最低要求」的前置）。成功时仍缓存一天；
+「接口通但数据不全」的情况保持原样（照旧重试）。
+
+#### 3. 逐帧翻译：正文增量直接拼帧
+
+一条回答里 95% 以上的帧都是正文增量。旧实现每来一个增量就 `new` 四个 `JSONObject`
+加一个 `JSONArray`（delta → choice → choices → chunk），再让 org.json 把整棵树序列化一遍
+—— 这些对象用完即弃，只是为了得到一行字。现在 `ChunkFrames` 直接把这一行拼出来，
+只对「delta 里只有 `content` 且值是字符串」的情况生效，其余形状仍走通用路径。
+
+同时 `Sse.Reader` 不再对 `data:` 行「解码 → 编码回字节 → 拷进缓冲 → 事件结束时再解码」：
+只有一条 data 行（绝大多数事件）时直接留住那行的字符串。
+
+| | 原来 | 现在 |
+|---|---|---|
+| 每帧耗时（SSE 字节 → 事件 → OpenAI 帧，2000 帧取最优） | 1.55 µs | **0.94 µs** |
+| 每帧分配 | 9.6 KB | **5.5 KB** |
+
+**输出在 Android 上逐字节不变**：Android 的 `JSONObject` 按插入顺序序列化、
+字符串转义由 `JSONStringer.string()` 负责，`ChunkFrames` 照同一条规则手写
+（键顺序、整数格式、`/` → `\/`、控制字符写成小写的 `u00xx`）。
+⚠ 桌面验证用的开源版 org.json 替身在这两点上与 Android 不同，所以
+「快路径 vs 通用路径」在桌面上只能比**解析后的 JSON**（`VerifyHot` 第 2 节），
+逐字节的断言锁的是 Android 的规则。
+
+#### 4. 上游连接复用：量过了，**没有**启用
+
+这是实测里最大的一笔，也是这一批唯一「查清楚但不改」的地方，所以把数据留在这里。
+
+- **现状**：每条请求对上游新建一条 TCP 连接（实测 3000 条请求 = 3000 条连接）。
+  原因很明确：五条转发链路的 `finally` 里都是 `conn.disconnect()`，而桌面 JDK 上
+  实测它会把连接收走、不留在连接池里。Android 的文档对 `disconnect()` 的描述是
+  「可能关闭连接池里空闲的连接」，所以真机上很可能同样是每条请求重新走一遍
+  TCP + TLS 握手（**未在手机上实测**）—— 而握手比上面所有条目加起来都贵。
+- **实验**：只把主路径那一行 `disconnect()` 去掉，1000 条请求立刻变成复用 1 条连接。
+- **但不是稳赢**：同一个实验里，首字节从 0.8 ms 变成了 **11.6 ms**，整条请求
+  从 4.4 ms 变成 15.4 ms。请求头和请求体是分两次写出的，在一条已经用过的连接上
+  会等对端的 ACK（Nagle 与延迟 ACK；新连接开头不触发）。回环上握手几乎免费，
+  所以净效果是变慢。真机上握手贵得多，净效果取决于对端服务器的 ACK 行为 ——
+  **而这一层在桌面上验证不了**。
+- **另一层风险是陈旧连接**：池里的空闲连接可能已被服务端或运营商 NAT 悄悄断掉，
+  下一次复用就是一次失败，甚至挂到读超时（300 秒）。现在的「每请求新连接」没有
+  这个问题。
+
+所以这一批**不动默认行为**。要在真机上验证，做法是：把 `finally` 里的 `disconnect()`
+换成「响应体读完才归还连接池，中途失败才断开」，然后在手机上对比连续请求的首字节，
+并盯住日志里有没有 `unexpected end of stream`。真机数据出来之前不建议启用。
+
+#### 5. 这一批新增的验证
+
+**`VerifyHot`（新文件，37 项）**，全程不联网（默认 `ProxySelector` 被换成
+「只有回环可达」，外部地址立刻连接失败）：
+
+- **请求侧（13 项）**：用一个会数自己 `toString()` 次数的 `JSONObject` 证明
+  「整形后只序列化一次」，而不是只看结果对不对 —— 结果对的实现完全可能多做两遍功；
+  另有惰性与字符串版的等价性、CodeArts 无原文时不返回 null、Qoder 传 null 等价于解析失败。
+- **正文帧（6 项）**：字节与 Android 转义规则一致、与通用 org.json 拼装语义相同、
+  工具调用与收尾帧仍走通用路径（没被快路径抢走）。
+- **SSE（6 项）**：多行 data 拼接、空 data 行、注释行、未闭合事件、单行 data 原样。
+- **配置退避（5 项）**：失败后一分钟内不发请求、超过才重试一次、重试失败重新退避。
+- **端到端（7 项）**：代理型 / WorkBuddy / ZCode 三条链路经真实网关 + 假上游；
+  其中「连续 3 条 ZCode 请求触发 0 次配置拉取、4 条请求对应 4 次上游调用」
+  直接锁住第 2 节的修复。
+
 ## 从源码构建
 
 不需要 Gradle：
@@ -1596,7 +2119,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## 验证记录
 
-十六组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
+十九组验证跑的都是 **APK 里同一份源码**（`app/src` 原样编译），把上游换成假服务。
 一条命令跑完：
 
 ```powershell
@@ -1604,25 +2127,72 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 ```
 
 ```text
-=== 1  网关本体                          PASS 123 / FAIL 0 ===
-=== 2  登录                              PASS  83 / FAIL 0 ===
+=== 1  网关本体                          PASS 126 / FAIL 0 ===
+=== 2  登录                              PASS 113 / FAIL 0 ===
 === 3  签到                              PASS  88 / FAIL 0 ===
 === 4  模型目录刷新                      PASS  31 / FAIL 0 ===
-=== 5  模型规格                          PASS  97 / FAIL 0 ===
-=== 6  华为 CodeArts                     PASS  91 / FAIL 0 ===
+=== 5  模型规格                          PASS 128 / FAIL 0 ===
+=== 6  华为 CodeArts                     PASS 106 / FAIL 0 ===
 === 7  ZCode 协议转换                    PASS  27 / FAIL 0 ===
-=== 7b ZCode 额度 / 领取 / 身份头        PASS  72 / FAIL 0 ===
-=== 8  Qoder                             PASS  52 / FAIL 0 ===
-=== 9  Qoder cosy 协议                   PASS  73 / FAIL 0 ===
+=== 7b ZCode 额度 / 领取 / 身份头        PASS  77 / FAIL 0 ===
+=== 8  Qoder                             PASS  96 / FAIL 0 ===
+=== 9  Qoder cosy 协议                   PASS 103 / FAIL 0 ===
 === 10 反封号引擎                        PASS  86 / FAIL 0 ===
 === 12 渠道排序                          PASS  30 / FAIL 0 ===
 === 13 聚合 / 路由 / 鉴权优化（含端到端） PASS 117 / FAIL 0 ===
 === 14 四渠道对齐四个插件                PASS  87 / FAIL 0 ===
 === 15 冒烟（真实 socket + 真实网关）    PASS  11 / FAIL 0 ===
 === 16 传输层加固（CL+TE / CORS / 头上限） PASS 15 / FAIL 0 ===
+=== 17 MiniMax 渠道（协议转换 / 思考三分） PASS 140 / FAIL 0 ===
+=== 18 热路径（只解析/序列化一次 · 帧快路径） PASS  37 / FAIL 0 ===
+=== 19 指纹伪装                          PASS 110 / FAIL 0 ===
 
-=== 全部验证通过 ===   （合计 1083 项断言，另加二维码编码器 32 项在 Node 侧）
+=== 全部验证通过 ===   （合计 1528 项断言，另加二维码编码器 32 项在 Node 侧）
 ```
+
+### 17. `verify/VerifyMinimax.java` —— MiniMax 渠道（140 项）
+
+MiniMax 的上游是 Anthropic Messages 协议，与 ZCode **同型但不同细节**，照抄会静默出错：
+
+| 差异点 | 照抄 ZCode 的后果 | 对应断言 |
+|---|---|---|
+| 帧类型判定 | ZCode 只看 `event:`；MiniMax 的 `event:` 可能为空 → **漏帧**（内容少一半） | 「空 event: 也没漏帧」 |
+| 思考块 | 类型叫 `thinking`、增量键是 `thinking` → 按 `text` 读会丢光思考 | 「thinking_delta 产出 reasoning_content」 |
+| 思考形态三分 | M3.1 传 `disabled` 会被 **400 硬拒**；M4 / DeepSeek-Flash 按 forced_on 只发 adaptive；旧 M2.7 传了被静默忽略 | 「M3.1 即使要 none 也发 adaptive」/「M4 forced_on：即使要 none 也发 adaptive」/「DeepSeek-Flash forced_on：只发 adaptive」 |
+| `input` 形状 | OpenAI 的 `arguments` 是字符串，Mavis 的 `input` 要对象 | 「input 是对象（不是 JSON 字符串）」 |
+| `tool` 角色 | 上游不认 `role:"tool"`，要变成 user 消息里的 `tool_result` 块 | 「role:tool 变成 user 消息」 |
+| 缺 `parameters` | `input_schema: null` 直接 400 | 「缺 parameters 时补空 input_schema」 |
+| `stop` 的三种载体 | 只判 `JSONArray` 会让停止词被静默丢弃 | 「stop 转成 stop_sequences」 |
+
+
+### 18. `verify/VerifyHot.java` —— 热路径（37 项）
+
+2026-12-13 第五批的断言，见上面「第五批 → 5. 这一批新增的验证」。与其他组不同的是：
+它**全程不联网**（默认 `ProxySelector` 换成「只有回环可达」），第 4 节正是靠
+「外部地址不可达」来验证配置拉取的退避。
+
+其中最有代表性的一条断言不是「结果对不对」，而是「**只做了一次**」：
+用一个会数自己 `toString()` 次数的 `JSONObject` 走完整形，次数必须是 1。
+结果正确的实现完全可能多做两遍功，只看结果永远发现不了。
+
+### 19. `verify/VerifyFingerprint.java` —— 指纹伪装（110 项）
+
+这一组断言刻意分成四类，因为**失败后果完全不同**：
+
+| 类 | 断言什么 | 错了会怎样 |
+|---|---|---|
+| **画像正确性** | 八个登录型 + 代理型各自落在正确的画像族；WorkBuddy 两区域的 Origin / 语言不合并；Go CLI 族不补浏览器头；ZCode / Raccoon 是桌面身份（`win32-x64` / `desktop-windows`） | 等于主动制造一条新指纹（比不伪装更糟） |
+| **只补不改** | 50 个契约头逐个确认在受保护名单里（大小写不敏感、空名也算受保护）；任何画像都不许去补受保护的头 | 这是**功能性**故障：流式变非流式、cosy 签名对不上、华为云 `SignedHeaders` 校验失败 —— 比「不够像」严重得多 |
+| **不制造矛盾** | 补齐后的头集合过一遍 `lint`，每个渠道都必须零问题；Raccoon 那处「UA 说 Windows、头说 android」**必须被报出来**；Go CLI 加 `Sec-Ch-Ua` 必须被判矛盾 | 这才是「伪装」唯一真正可验证的部分 |
+| **稳定性** | 同一渠道两次取 `install` 一致、`install`≠`session`、不同渠道互不相同、落盘后读回仍是同一个值、`X-Request-Id` 5 次取样全不同 | 每次换设备号正是 ZCode `3012 unusual activity` 的触发条件 |
+
+第 5 节反过来验**诊断本身有效**：裸 `Java/25.x` UA、缺 UA、UA 与
+`X-IDE-Version` 版本漂移、`Accept-Encoding: gzip`、Electron 族缺语言/来源 ——
+每一条都必须被 `lint` 抓出来；而「缺语言」必须是 `fatal=false`，否则界面天天报红，
+用户会连真问题一起忽略。
+
+> 这一组不联网、不需要 Android（`Fingerprint` 是纯 JDK）。
+
 
 ### 14. `verify/VerifyAlign.java` —— 四渠道对齐四个插件（85 项）
 
@@ -1688,7 +2258,7 @@ bug 形态**全部是「看起来正常」**：
 scoped 端点失败要能退 `/v3/config`，且 `auto`/`default` 别名与
 出图、补全类模型必须被过滤 —— 这几条错了表现都是「刷新出来少一半或点了没反应」。
 
-### 13. `verify/VerifyOptimize.java` —— 聚合 / 路由 / 鉴权（110 项）
+### 13. `verify/VerifyOptimize.java` —— 聚合 / 路由 / 鉴权（117 项）
 
 这一组给「本轮优化的每一条改动」配一条可执行断言。之所以必须离线锁住，
 是因为它们的 bug 形态全部是「看起来正常」：
@@ -1723,7 +2293,7 @@ PASS  /v1 不回显 API Key（会被局域网访问）
 的行为 —— 手写 chunked 分块、超大 `Content-Length`、响应头与实际字节是否一致，
 这些用高层客户端根本发不出来。
 
-### 2. `verify/VerifyCheckin.java` —— 签到（88 项）与 `verify/VerifyLogin.java` —— 登录（83 项）
+### 2. `verify/VerifyCheckin.java` —— 签到（88 项）与 `verify/VerifyLogin.java` —— 登录（111 项）
 
 对着假上游跑 Qoder 的真实状态机，逐字段核对落位：
 
@@ -1754,7 +2324,7 @@ PASS  解析 cookie 串 / cookie 值做了 URL 解码
 PASS  Raccoon 拉模型不发请求（直接返回空）
 ```
 
-### 3. `verify/VerifyCodeArts.java` —— 华为 CodeArts（91 项）
+### 3. `verify/VerifyCodeArts.java` —— 华为 CodeArts（106 项）
 
 这个渠道每一环都「错一个字节就全 401」，所以逐层钉住：
 
@@ -1873,7 +2443,7 @@ Raccoon 发短信      → 400 captcha_token required / invalid（顺序：先�
 Raccoon 手机号加密   → 用 publicKey 解密网页真实密文，得回原号码 ✅
 Raccoon 聊天端点     → 401 authorization_verify_error（存在且要鉴权）
 Raccoon 模型目录     → `/llm/v2/model_catalog` 401（存在）/ `/llm/v2/models` 404
-Raccoon 扫码落地页   → /login/mp 对所有 UA 均 404 → 扫码方案放弃
+Raccoon 扫码落地页   → /login/mp 2026-12-14 按插件改回扫码方案（本地生成 code）
 CodeArts 授权页      → 200（华为云统一认证，SMS / 密码登录均可用）
 CodeArts STS 换令牌  → 假 code → HTTP 400 STS.1805 invalid authorization code
                        （说明表单字段与 DPoP 签名都被接受，只是 code 无效）
@@ -1993,8 +2563,8 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `app/src/com/wbgateway/CodeArtsLogin.java` | **华为 CodeArts 登录/续期**：PKCE + DPoP + STS 换临时 AK/SK（纯逻辑，可离线验证） |
 | `app/src/com/wbgateway/CodeArtsLoginActivity.java` | **CodeArts 登录页**：内置 WebView 截获 `127.0.0.1/oauth/callback` |
 | `app/src/com/wbgateway/HuaweiSign.java` | **华为云 SDK-HMAC-SHA256 签名**（聊天、模型目录、积分、签到都走它） |
-| `app/src/com/wbgateway/RaccoonLoginActivity.java` | **Raccoon 登录页**：WebView 走官方网页登录，登录后取 token 回传 |
-| `app/src/com/wbgateway/ZcodeLoginActivity.java` | **ZCode 登录页**：内置 WebView 自动截获 `zcode://` 回调 |
+| `app/src/com/wbgateway/RaccoonLoginActivity.java` | **Raccoon 登录页**：WebView 走官方网页登录（扫码/短信），登录后取 token 回传 |
+| `app/src/com/wbgateway/ZcodeLoginActivity.java` | **ZCode 登录页**：内置 WebView 打开 CLI 授权 `authorize_url`，后台按 `flow_id` 轮询 |
 | `app/src/com/wbgateway/OAuthCallback.java` | **OAuth 回调解析**（纯逻辑，零 Android 依赖，可离线验证） |
 | `app/src/com/wbgateway/RaccoonToken.java` | **Raccoon 登录态解析**（纯逻辑，零 Android 依赖，可离线验证） |
 | `app/src/com/wbgateway/LoginPage.java` | **各渠道官方登录页地址**（「打开登录页」入口） |
@@ -2014,21 +2584,26 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `app/src/com/wbgateway/Checkin.java` | **每日签到 / 额度领取**（WorkBuddy / Qoder / ZCode / CodeArts） |
 | `app/src/com/wbgateway/AutoCheckin.java` | **自动签到**（打开 App 触发，每天每渠道一次，失败不记账） |
 | `app/src/com/wbgateway/Credits.java` | **积分查询**（WorkBuddy / Qoder / Raccoon / ZCode / CodeArts） |
-| `app/src/com/wbgateway/ModelMeta.java` | **模型元数据表（54 条）**：id → 友好名/上下文/输出/推理档位/图片 |
+| `app/src/com/wbgateway/ModelMeta.java` | **模型元数据表（82 条）**：id → 友好名/上下文/输出/推理档位/图片 |
 | `app/src/com/wbgateway/Ui.java` | **视觉设计系统**：表面材质（微渐变 + 高光丝 `Surface`）、色彩语义、字号层级、Canvas 矢量图标、可点击涟漪、按宽度自动缩字号（`monoFit`） |
 | `app/src/com/wbgateway/GatewayService.java` | 前台服务（保活） |
 | `app/src/com/wbgateway/MainActivity.java` | UI |
 | `verify/Verify.java` | 网关本体验证（123 项断言，含 SSE 伪成功改写 / 鉴权覆盖 / 会话三元组） |
-| `verify/VerifyLogin.java` | 登录验证（83 项断言） |
+| `verify/VerifyLogin.java` | 登录验证（113 项断言：设备码状态机 / 续期头 / Qoder sash 头 / Raccoon 头分层 / ZCode 清单） |
 | `verify/VerifyCheckin.java` | 签到 + 自动签到验证（88 项） |
 | `verify/VerifyCatalog.java` | 模型目录刷新验证（31 项） |
-| `verify/VerifySpec.java` | 模型规格解析验证（97 项） |
-| `verify/VerifyCodeArts.java` | 华为 CodeArts 验证（91 项：签名 / DPoP / 凭据识别 / 签到链路） |
+| `verify/VerifySpec.java` | 模型规格解析验证（128 项） |
+| `verify/VerifyCodeArts.java` | 华为 CodeArts 验证（106 项：签名 / DPoP / 凭据识别 / 9 条实时目录 / 签到链路） |
 | `verify/VerifyZcode.java` | ZCode 协议转换验证（25 项：请求/响应/流式/错误） |
-| `verify/VerifyQoder.java` | Qoder 验证（52 项：基址 / 可用模型集合 / 规格 / SSE 伪成功） |
+| `verify/VerifyQoder.java` | Qoder 验证（96 项：基址 / 分区域内置清单 / 规格 / SSE 伪成功） |
 | `verify/VerifyGuard.java` | 反封号引擎验证（86 项：识别 / 策略 / 闸门 / 失败回填 / 冷却跨重启 / 端到端） |
 | `verify/VerifyChannelOrder.java` | 渠道排序验证（30 项：默认顺序 / 自定义优先 / 新渠道排最后 / 落盘编号） |
-| `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（110 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
+| `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（117 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
+| `verify/VerifyCosy.java` | Qoder cosy 协议验证（103 项：自定义 base64 / 签名 / 身份常量 / 分区域清单 / 探测分类） |
+| `verify/VerifyFingerprint.java` | 指纹画像验证（110 项：画像 / 只补不改 / 自洽 / 稳定性 / 端到端） |
+| `verify/VerifyHot.java` | 热路径验证（37 项，全程不联网） |
+| `verify/VerifyHttp.java` | 传输层加固验证（15 项真实 socket） |
+| `verify/VerifyMinimax.java` | MiniMax 渠道验证（140 项） |
 | `verify/VerifyAlign.java` | 四渠道对齐四个插件验证（45 项：会话亲和键 / ZCode 空响应与 tool_calls / 11140 双支 / CodeArts max_tokens 上限 / 版本单一来源） |
 | `verify/VerifyQr.java` + `run-qr-verify.mjs` | 二维码编码器逐模块对账（32 项） |
 | `verify/org/json/*` | **仅验证用**的最小 `org.json` 替身（Android 自带，桌面没有；不进 APK） |
@@ -2037,3 +2612,7 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `verify/com/wbgateway/CodeArtsCallbackProbe.java` | 验证桥接（CodeArts 回调取 code） |
 | `verify/com/wbgateway/CatalogProbe.java` | 验证桥接（模型目录解析：scoped / `/v3/config`） |
 | `verify/com/wbgateway/RateProbe.java` | 验证桥接（积分倍率归一化 / CodeArts 分档 / 促销时间窗） |
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 Cr1ses。

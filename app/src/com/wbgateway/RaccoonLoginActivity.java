@@ -318,8 +318,11 @@ public class RaccoonLoginActivity extends Activity {
             probe.accessToken = token;
             probe.officeIdentity = "";
             try {
-                org.json.JSONObject body = ChannelLogin.requestJsonPublic(
-                        "GET", spec.endpoint + "/api/web/auth/v1/user_info", spec, probe, null, 10_000);
+                // 按插件 raccoonHeaders：有 Content-Type、无平台/版本/设备；
+                // 不走 requestJsonPublic（会带 WorkBuddy 的 X-Domain / X-Product）
+                org.json.JSONObject body = LoginProviders.requestRaccoon(
+                        "GET", spec.endpoint + "/api/web/auth/v1/user_info", probe,
+                        null, 10_000, false, "", true);
                 // 拿到 data 即说明令牌有效
                 if (body.optJSONObject("data") != null) return token;
             } catch (Exception ignored) {
@@ -435,8 +438,9 @@ public class RaccoonLoginActivity extends Activity {
         // 补昵称与组织标识（失败不影响登录）
         try {
             if (spec != null) {
-                org.json.JSONObject body = ChannelLogin.requestJsonPublic(
-                        "GET", spec.endpoint + "/api/web/auth/v1/user_info", spec, c, null, 12_000);
+                org.json.JSONObject body = LoginProviders.requestRaccoon(
+                        "GET", spec.endpoint + "/api/web/auth/v1/user_info", c,
+                        null, 12_000, false, c.raccoonDeviceId, true);
                 org.json.JSONObject data = body.optJSONObject("data");
                 if (data != null) {
                     String name = data.optString("name", "");

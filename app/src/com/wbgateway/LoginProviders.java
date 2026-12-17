@@ -162,8 +162,30 @@ public class LoginProviders {
     public static final String QODER_CN = "qodercn";
     public static final String ZCODE = "zcode";
     public static final String RACCOON = "raccoon";
+
+    /**
+     * Raccoon 的客户端平台标识。
+     *
+     * <p>取自 dsh-our-free-model 的 `raccoon-product.ts`（`clientPlatform`）。
+     * ⚠ 原来这里发的是 `android`，而同一请求的 UA 是
+     * `Raccoon Work/1.0.35 (Windows)` —— **一条请求声称两个平台**。官方只发布
+     * 桌面客户端（没有手机版），所以正确的伪装是跟着桌面身份走，
+     * 而不是让平台头与 UA 互相矛盾。
+     */
+    public static final String RACCOON_CLIENT_PLATFORM = "desktop-windows";
+
+    /** Raccoon 的客户端版本标识（`clientVersion`，取自同一份插件规格）。 */
+    public static final String RACCOON_CLIENT_VERSION = "v1.0.35";
+
+    /** Qoder 官方桌面客户端 UA（插件 `qoder-credits.ts` 的 creditsHeaders）。 */
+    public static final String QODER_SASH_USER_AGENT = "Qoder";
+    /** Qoder `/sash/` 接口的桌面端身份（插件的 `sashClientType`）。 */
+    public static final String QODER_SASH_CLIENT_TYPE = "10";
+
     /** 华为 CodeArts（华为云）。 */
     public static final String CODEARTS = "codearts";
+    /** MiniMax Code（稀宇科技）。 */
+    public static final String MINIMAX = "minimax";
 
     private static final Map<String, Spec> SPECS = new LinkedHashMap<>();
 
@@ -188,15 +210,19 @@ public class LoginProviders {
 
         // （WorkBuddy 的开关在各自 Spec 注册之后由 markWorkbuddyQuirks 打上）
         // Qoder：设备码式 PKCE（授权页在 qoder.com，换 token 在 openapi.qoder.sh）
+        //
+        // ⚠ UA 必须是 `Go-http-client/2.0`，不是 `qoder/1.0.0`：cosy 推理端点
+        //   （`/algo/...`）认的是**桌面 CLI 的 Go 客户端身份**。这一条与
+        //   `cosy-clienttype` / `cosy-version` 是一套，见 QoderCosy 的注释。
         SPECS.put(QODER, new Spec(
                 QODER, "Qoder",
                 "https://qoder.com", "https://openapi.qoder.sh", "qoder.com",
-                "qoder", "qoder", "qoder/1.0.0", "https://qoder.com/", false));
+                "qoder", "qoder", QoderCosy.USER_AGENT, "https://qoder.com/", false));
 
         SPECS.put(QODER_CN, new Spec(
                 QODER_CN, "Qoder（中国版）",
                 "https://qoder.cn", "https://openapi.qoder.com.cn", "qoder.cn",
-                "qoder", "qoder", "qoder/1.0.0", "https://qoder.cn/", false));
+                "qoder", "qoder", QoderCosy.USER_AGENT, "https://qoder.cn/", false));
 
         SPECS.put(ZCODE, new Spec(
                 ZCODE, "ZCode（智谱）",
@@ -217,6 +243,15 @@ public class LoginProviders {
                 "codearts.huaweicloud.com",
                 "codearts", "codearts", "CodeArts/5.2.0",
                 "https://codearts.huaweicloud.com/portal/login", false));
+
+        // MiniMax Code（稀宇）：设备码 OAuth（account.minimax.cn）换 OAuth 令牌，
+        // 之后走 agent.minimax.cn 的 Mavis 端点。与 ZCode 同型 —— 上游是
+        // **Anthropic Messages 协议**，不是 OpenAI 兼容，详见 MinimaxBridge。
+        SPECS.put(MINIMAX, new Spec(
+                MINIMAX, "MiniMax Code",
+                "https://account.minimax.cn", "https://agent.minimax.cn", "minimax.cn",
+                "minimax", "minimax", MinimaxBridge.USER_AGENT,
+                "https://account.minimax.cn/", false));
         // WorkBuddy 两区域：三道门全部实测踩过（2026-11-10），统一打标
         markWorkbuddyQuirks(WB_INTL);
         markWorkbuddyQuirks(WB_CN);
@@ -388,93 +423,113 @@ public class LoginProviders {
      * 于是调用时网关报「渠道未配置 Base URL」，看起来像配置缺失。
      * 现在登录落库时就写好；`Channel.fromJson` 对老渠道也会兜底。
      *
-     * <p>⚠ 两个 Qoder 区域的基址**语义不同**（2026-11-05 实测）：
+     * <p>⚠ 两个 Qoder 区域的基址**语义相同，都是根地址**：
      * <ul>
-     *   <li>国际版 `https://api2-v2.qoder.sh/model/v1` —— 公开 OpenAI 兼容端点，
-     *       网关拼 `/chat/completions` 直接可用（6 个模型）。</li>
-     *   <li>国内版 `https://gateway.qoder.com.cn` —— 这是**根地址**：CN 没有公开
-     *       OpenAI 端点（`/model/v1/chat/completions` 实测 404），只能走
-     *       `/algo/api/v2/service/pro/sse/agent_chat_generation`，路径由
-     *       {@code Gateway.proxyChatQoder} 自己拼，不在这里拼。</li>
+     *   <li>国际版 `https://api2.qoder.sh` —— 加密推理主机。</li>
+     *   <li>国内版 `https://gateway.qoder.com.cn` —— 同上，路径一致。</li>
      * </ul>
+     *
+     * <p><b>2026-12-14 按 dsh-our-free-model 改回 `api2.qoder.sh`</b>：插件的
+     * `QODER.encryptedInferBase` 是 `https://api2.qoder.sh`（另一个
+     * `inferBase: https://api2-v2.qoder.sh` 插件**不用于**加密推理）。此前的
+     * `api1.qoder.sh` 是 2026-12-05 为绕开「api2 恒回 NGHTTP2_INTERNAL_ERROR」
+     * 选的替代地址（插件注释也记着同一现象），而用户已决定「全部按插件规格」，
+     * 故回到插件值。若国际版在你这台网络下仍连不上，那是插件注释里记着的
+     * 同一个已知网络问题，不是地址写错。
+     *
+     * <p><b>为什么不能再用 `api2-v2.qoder.sh/model/v1`</b>：那个「公开 OpenAI
+     * 兼容端点」已经**下线** —— 2026-12-05 实测它的 A 记录已不存在（NXDOMAIN），
+     * 任何请求都拿不到响应。网关曾把它当国际版默认 `baseUrl` 落库，于是国际版
+     * 渠道每条聊天请求都发往一个不存在的域名，表现是「登录成功、一聊天就超时」。
+     *
+     * <p>两区域都走同一条 cosy 加密推理路径（`proxyChatQoder` 自己拼
+     * `/algo/...`），所以这里的返回值只是渠道的基址字段，不参与拼 chat URL。
      */
     public static String chatBaseFor(String loginType) {
         if (WB_INTL.equals(loginType)) return "https://www.workbuddy.ai/v2";
         if (WB_CN.equals(loginType)) return "https://www.codebuddy.cn/v2";
-        if (QODER.equals(loginType)) return "https://api2-v2.qoder.sh/model/v1";
+        if (QODER.equals(loginType)) return "https://api2.qoder.sh";
         if (QODER_CN.equals(loginType)) return "https://gateway.qoder.com.cn";
         if (ZCODE.equals(loginType)) return "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1";
         if (RACCOON.equals(loginType)) return "https://xiaohuanxiong.com/api/web/llm/v2";
         if (CODEARTS.equals(loginType)) return CodeArtsLogin.API_BASE;
+        if (MINIMAX.equals(loginType)) return MinimaxBridge.CHAT_BASE;
         return "";
     }
 
     /**
-     * Qoder / Qoder 中国版**真实可用**的模型 id。
+     * Qoder / Qoder 中国版**真实可用**的模型 id（国际版）。
      *
-     * <p>⚠ 这一条是**实测出来的**（2026-11-04，真实 `dt-` token 逐个打
-     * `POST /model/v1/chat/completions`）：
+     * <h3>2026-12-05 复核：改用真实目录端点</h3>
+     *
+     * 以前的结论建立在「`api2-v2.qoder.sh/model/v1` 公开端点只有 6 个能用」上，
+     * 而那个端点**已经下线**（域名 NXDOMAIN）。现在的权威来源是 cosy 的目录接口：
+     *
      * <pre>
-     * 200 OK : ultimate, qmodel, kmodel, gmodel, dmodel, mmodel
-     * 400    : cmodel, smodel, qmodel_38max, qfmodel, qmodel_latest, kmodel_latest,
-     *          gfmodel, dfmodel          ← "Unsupported model"
-     * 429    : auto, efficient           ← "All backends failed"（服务端后端不可用）
+     * GET {gateway}/algo/api/v2/model/list     （Bearer COSY 签名）
+     * → {"chat":[{key, display_name, enable, is_vl, is_default, …}], …}
      * </pre>
      *
-     * <p>所以内置表里那 17 条**多数是错的**：它们是「目录里声明过的」，
-     * 不代表这个端点接受。界面若列出来，用户点了必失败 —— 现在只留 200 的那 6 个。
+     * <p>⚠ 2026-12-14 按 dsh-our-free-model 的 `qoder-catalog.ts` 去掉了
+     * `?Encode=1`：插件用 WASM 的 `prepareAuthRequest` 发，该 query 不存在。
      *
-     * @return 真实可调用的模型 id（保序）
+     * <p>实测（2026-12-05，真实 PAT 换 jobToken 后拉取）国际版返回 19 条：
+     * `auto, ultimate, fast, efficient, smodel, cmodel, qmodel_latest,
+     * qmodel_38max, qfmodel, mmodel_latest, jmodel, kmodel_latest, kmodel,
+     * gmodel_latest, gmodel, gfmodel, dmodel, dfmodel, mmodel`。
+     *
+     * @return 内置兜底清单（保序，国际版）
      */
     public static java.util.List<String> qoderUsableModels() {
         return qoderUsableModels(QODER);
     }
 
     /**
-     * 按区域返回**实测可用**的模型 id。
+     * 按区域返回**内置兜底**的模型 id。
      *
-     * <p>两区域的可用集**完全不同**（2026-11-05 用 cosy 签名逐个实测）：
+     * <p>来源：`dsh-our-free-model@3.1.0` 的 `QODER_FALLBACK_MODELS` 与
+     * `QODER_CN_FALLBACK_MODELS`（2026-12-16 同步）。两区域不是同一张表：
+     * 国际版 17 条、中国版 14 条（各有独有 key 与同名不同规格的模型）。
      *
-     * <pre>
-     * 国内版 gateway.qoder.com.cn（10 个）
-     *   200 OK : qmodel, gmodel, kmodel, dmodel, mmodel,
-     *            dfmodel, gfmodel, qmodel_38max, qmodel_latest, kmodel_latest
-     *   429    : cmodel, smodel        ← provider_error（后端不可用，非权限）
-     *   429    : qfmodel               ← RESOURCE_LIMIT
-     *   400    : ultimate              ← Unsupported model
-     *
-     * 国际版 api2.qoder.sh
-     *   明文 /model/v1（6 个，走的是按量计费通道）
-     *   200 OK : ultimate, qmodel, kmodel, gmodel, dmodel, mmodel
-     *   加密 /algo   ← 当时全部回 RESOURCE_LIMIT，但后来实测是**排队**（会自行恢复）
-     * </pre>
-     *
-     * <p>所以国内版反而比国际版**多 4 个可用模型**，这与「国际版更强」的直觉相反。
+     * <p>注意「内置清单」与「探测候选」是两件事：本方法只返回插件声明
+     * 的兜底清单，不再把 `qoderProbeCandidates` 追加进来。
      */
     public static java.util.List<String> qoderUsableModels(String loginType) {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (QODER_CN.equals(loginType)) {
-            // 国内版：2026-11-10 用 cosy 签名逐个实测，这 11 个能出正文。
-            // ⚠ 这份清单会随账号额度变，不能当成永久事实 —— 界面上的
-            //   「繁忙」标记由 QoderProbe 运行时探测写，见 ModelCatalog。
-            out.add("qmodel");
-            out.add("gmodel");
-            out.add("kmodel");
-            out.add("dmodel");
-            out.add("mmodel");
-            out.add("smodel");
-            out.add("dfmodel");
-            out.add("gfmodel");
+            // 插件 QODER_CN_FALLBACK_MODELS（14 条，顺序原样）
+            out.add("auto");
             out.add("qmodel_38max");
-            out.add("qmodel_latest");
             out.add("qfmodel");
-        } else {
-            // 国际版：公开 /model/v1 端点的 6 个
-            out.add("ultimate");
+            out.add("qmodel_latest");
             out.add("qmodel");
+            out.add("q37fmodel");
+            out.add("dmodel");
+            out.add("dfmodel");
+            out.add("gmodel");
+            out.add("gfmodel");
+            out.add("gm51model");
+            out.add("kmodel_latest");
+            out.add("kmodel");
+            out.add("mmodel");
+        } else {
+            // 插件 QODER_FALLBACK_MODELS（17 条，顺序原样）
+            out.add("auto");
+            out.add("ultimate");
+            out.add("performance");
+            out.add("efficient");
+            out.add("smodel");
+            out.add("cmodel");
+            out.add("qmodel_38max");
+            out.add("qfmodel");
+            out.add("qmodel_latest");
+            out.add("qmodel");
+            out.add("kmodel_latest");
             out.add("kmodel");
             out.add("gmodel");
+            out.add("gfmodel");
             out.add("dmodel");
+            out.add("dfmodel");
             out.add("mmodel");
         }
         return out;
@@ -559,28 +614,36 @@ public class LoginProviders {
      */
     public static java.util.List<String> qoderProbeCandidates(String loginType) {
         java.util.List<String> out = new java.util.ArrayList<>();
-        // 历史上出现过排队的模型；两区域不同，分别列。
-        if (QODER_CN.equals(loginType)) {
-            out.add("kmodel_latest");
-            out.add("qfmodel");
-        } else {
-            out.add("cmodel");
-            out.add("smodel");
-            out.add("qfmodel");
-            out.add("qmodel_38max");
-            out.add("qmodel_latest");
-            out.add("kmodel_latest");
-            out.add("gfmodel");
-            out.add("dfmodel");
-        }
+        // 实测最容易排队的几个（2026-11 至 2026-12 的真实报码）：
+        //   dmodel / gmodel   → 10605 RESOURCE_LIMIT（queueType p4，retryAfterSeconds 60）
+        //   qfmodel           → 147 专属资源包余额不足
+        //   kmodel_latest     → 曾连打五轮全部正常，仅偶发排队
+        // 两区域现在用同一份候选：目录端点已统一，区域差异只在账号权限。
+        out.add("dmodel");
+        out.add("gmodel");
+        out.add("qfmodel");
+        out.add("kmodel_latest");
+        out.add("smodel");
+        out.add("cmodel");
+        out.add("qmodel_38max");
+        out.add("gfmodel");
+        out.add("dfmodel");
         return out;
     }
     /**
      * Qoder 加密推理端点（`/algo/...`）的**根地址**。
      *
-     * <p>⚠ 与国际版的公开端点 `api2-v2.qoder.sh` 是**不同主机**：
-     * 加密推理在国际版走 `api2.qoder.sh`、国内版走 `gateway.qoder.com.cn`。
-     * 拿公开端点的基址去拼 algo 路径会 404，反之亦然。
+     * <p>两区域各一个网关主机，chat / models / jobToken 三个端点**共用它**：
+     * <ul>
+     *   <li>国际版 `https://api2.qoder.sh`</li>
+     *   <li>国内版 `https://gateway.qoder.com.cn`</li>
+     * </ul>
+     *
+     * <p>⚠ 2026-12-14 按 dsh-our-free-model 回到 `api2.qoder.sh`：插件
+     * `QODER.encryptedInferBase` 就是它。中间的 `api1.qoder.sh` 是
+     * 2026-12-05 为绕开「api2 恒回 NGHTTP2_INTERNAL_ERROR」选的替代地址
+     * （插件注释记录了同一现象），用户已决定全部按插件规格，因此回到插件值。
+     * 若国际版在本机仍连不上，属于同一个已知网络问题，不是地址写错。
      */
     public static String qoderAlgoBase(String loginType) {
         if (QODER_CN.equals(loginType)) return "https://gateway.qoder.com.cn";
@@ -997,19 +1060,17 @@ public class LoginProviders {
             c.modelSpecs.putAll(raccoonBuiltinSpecs());
         } else if (CODEARTS.equals(c.loginType)) {
             c.modelSpecs.putAll(codeartsBuiltinSpecs());
+        } else if (MINIMAX.equals(c.loginType)) {
+            c.modelSpecs.putAll(MinimaxBridge.builtinSpecs());
         }
     }
 
     /**
-     * Qoder 的真实模型表（**17 条，带完整规格**）。
+     * Qoder 的内置真实规格表（国际版，17 条）。
      *
-     * <p>数据来源：`$DSH_HOME/.qoder-catalog.qoder.json`（桌面版从上游拉下来缓存的目录），
-     * 字段逐条核对过 —— `key` 是调用用的 id，`id` 才是展示名（两者是**反的**，别搞混）。
-     *
-     * <p>为什么内置而不是实时拉：实测 Qoder **没有模型目录端点**。
-     * 同一 token 调 `/sash/api/v1/me/campaigns` 与 `/sash/api/v2/me/usage` 都是 200，
-     * 而 `/sash/api/v1/me/models`、`/sash/api/v2/models` 等全部 404 —— 说明不是权限问题，
-     * 是这个接口不存在。
+     * <p>数据来源：`dsh-our-free-model@3.1.0` 的 `QODER_FALLBACK_MODELS`
+     * 与 `QODER_CN_FALLBACK_MODELS`（2026-12-16 同步）。`key` 是调用用的 id，
+     * `id` 才是展示名（两者是**反的**，别搞混）。
      *
      * @return id → 规格（保序）
      */
@@ -1018,62 +1079,75 @@ public class LoginProviders {
     }
 
     /**
-     * 按区域返回内置规格表，只保留**实测可调用**的模型。
+     * 按区域返回内置规格表（与插件的 fallbackModels 一一对应）。
      *
-     * <p>目录里声明的 17 个里多数打不通（400 Unsupported model 或 429 后端不可用），
-     * 给它们配规格只会让界面「看起来能用」而点了就失败。
+     * <p>国际版 17 条、中国版 14 条；两区域存在同名不同规格的模型
+     * （`mmodel`：国际版 MiniMax-M3 1M，中国版 MiniMax-M2.7 200K）。
+     * 不再把探测候选追加进内置清单。
      */
     public static java.util.Map<String, ModelSpec> qoderBuiltinSpecs(String loginType) {
         java.util.Map<String, ModelSpec> usable = new java.util.LinkedHashMap<>();
-        java.util.Map<String, ModelSpec> all = qoderAllSpecs();
+        java.util.Map<String, ModelSpec> all = qoderAllSpecs(loginType);
 
-        // 先列可直接用的
         for (String id : qoderUsableModels(loginType)) {
             ModelSpec known = all.get(id);
             if (known == null) continue;
             // 复制一份：all 是共享模板，直接改会污染另一个区域的判断
             usable.put(id, known.copy());
         }
-
-        // 再补候选：用户要能看到「升级套餐能多用什么」，所以不能藏起来。
-        // ⚠ 这里**不打标记** —— 标记由运行时探测（QoderProbe）按真实响应写，
-        //   否则会把「此刻恰好能用」误报成「需要订阅」（实测确实会来回变）。
-        for (String id : qoderProbeCandidates(loginType)) {
-            if (usable.containsKey(id)) continue;
-            ModelSpec known = all.get(id);
-            if (known == null) continue;
-            usable.put(id, known.copy());
-        }
         return usable;
     }
-    /** 目录里声明过的全部 Qoder 模型（含打不通的那些，仅供内部查规格）。 */
+    /** 某个区域的完整 Qoder 规格表（含该区域清单里的所有 id）。 */
     static java.util.Map<String, ModelSpec> qoderAllSpecs() {
+        return qoderAllSpecs(QODER);
+    }
+
+    static java.util.Map<String, ModelSpec> qoderAllSpecs(String loginType) {
         java.util.Map<String, ModelSpec> m = new java.util.LinkedHashMap<>();
-        // key, 展示名, 上下文, 输出(上游未报→0), 图片, 推理, 档位, 价格倍率, 免费
-        addQoder(m, "auto", "Auto", 200000, 0, true, false, "", 0.5, false);
-        addQoder(m, "ultimate", "Ultimate", 1000000, 0, true, true, "xhigh/high/low/max/medium", 2, false);
-        addQoder(m, "performance", "Performance", 1000000, 0, true, true, "xhigh/high/low/max/medium", 1.1, false);
-        addQoder(m, "efficient", "Efficient", 200000, 0, true, false, "", 0.3, false);
-        addQoder(m, "smodel", "Sonus", 180000, 0, true, true, "xhigh/high/low/max/medium", 8, false);
-        addQoder(m, "cmodel", "Cantus", 180000, 0, true, true, "xhigh/high/low/max/medium", 4, false);
-        addQoder(m, "qmodel_38max", "Qwen3.8-Max", 180000, 0, true, true, "xhigh/low/medium", 0.5, false);
-        addQoder(m, "qfmodel", "Qwen3.8-Flash", 180000, 0, true, true, "xhigh/low/medium", 0, true);
-        addQoder(m, "qmodel_latest", "Qwen3.7-Max", 1000000, 0, true, true, "", 0.5, false);
-        addQoder(m, "qmodel", "Qwen3.7-Plus", 1000000, 0, true, true, "", 0.1, false);
-        addQoder(m, "kmodel_latest", "Kimi-K3", 180000, 0, true, true, "high/low/max", 1.4, false);
-        // 上游 maxInputTokens 报 0（未上报），用 defaultContextWindow 兜底
-        addQoder(m, "kmodel", "Kimi-K2.8-Preview", 200000, 0, true, true, "high/low/max", 0.8, false);
-        addQoder(m, "gmodel", "GLM-5.3", 180000, 0, true, true, "high/low/max", 0.8, false);
-        addQoder(m, "gfmodel", "GLM-5.3-Flash", 1000000, 0, true, true, "high/max", 0.1, false);
-        addQoder(m, "dmodel", "DeepSeek-V4-Pro", 1000000, 0, true, true, "high/max", 0.5, false);
-        addQoder(m, "dfmodel", "DeepSeek-Flash", 1000000, 0, true, true, "high/max/low", 0.1, false);
-        addQoder(m, "mmodel", "MiniMax-M3", 180000, 0, true, false, "", 0.2, false);
+        // 2026-12-16 按 dsh-our-free-model@3.1.0 的 QODER_FALLBACK_MODELS /
+        // QODER_CN_FALLBACK_MODELS 逐条同步：两区域各一张表；同名模型在
+        // 区域间可能有不同上下文/名称（`mmodel`），区域独有 key 也各自补上。
+        // key, 展示名, 上下文, 输出(上游未报→0), 图片, 推理, 档位, 默认档, 价格倍率, 免费
+        if (QODER_CN.equals(loginType)) {
+            addQoder(m, "auto", "Auto", 200000, 0, true, false, "", "", 0.5, false);
+            addQoder(m, "qmodel_38max", "Qwen3.8-Max", 1000000, 0, true, true, "xhigh/low/medium", "medium", 0.2, true);
+            addQoder(m, "qfmodel", "Qwen3.8-Flash", 1000000, 0, true, true, "xhigh/low/medium", "medium", 0, true);
+            addQoder(m, "qmodel_latest", "Qwen3.7-Max", 1000000, 0, true, false, "", "", 0.1, false);
+            addQoder(m, "qmodel", "Qwen3.7-Plus", 1000000, 0, true, false, "", "", 0.04, false);
+            addQoder(m, "q37fmodel", "Qwen3.7-Flash", 1000000, 0, true, false, "", "", 0.1, false);
+            addQoder(m, "dmodel", "DeepSeek-V4-Pro", 1000000, 0, true, true, "high/max", "max", 0.5, false);
+            addQoder(m, "dfmodel", "DeepSeek-Flash", 1000000, 0, true, true, "high/max/low", "max", 0.1, false);
+            addQoder(m, "gmodel", "GLM-5.3", 1000000, 0, true, true, "high/low/max", "max", 0.8, false);
+            addQoder(m, "gfmodel", "GLM-5.3-Flash", 1000000, 0, true, true, "high/max", "max", 0.1, false);
+            addQoder(m, "gm51model", "GLM-5.2", 1000000, 0, true, true, "high/max", "max", 0.6, false);
+            addQoder(m, "kmodel_latest", "Kimi-K3", 1000000, 0, true, false, "high/low/max", "max", 1.4, false);
+            addQoder(m, "kmodel", "Kimi-K2.8-Preview", 1000000, 0, true, true, "high/low/max", "max", 0.8, false);
+            addQoder(m, "mmodel", "MiniMax-M2.7", 200000, 0, false, false, "", "", 0.2, false);
+        } else {
+            addQoder(m, "auto", "Auto", 200000, 0, true, false, "", "", 0.5, false);
+            addQoder(m, "ultimate", "Ultimate", 1000000, 0, true, true, "xhigh/high/low/max/medium", "high", 2, false);
+            addQoder(m, "performance", "Performance", 1000000, 0, true, true, "xhigh/high/low/max/medium", "medium", 1.1, false);
+            addQoder(m, "efficient", "Efficient", 1000000, 0, true, false, "", "", 0.3, false);
+            addQoder(m, "smodel", "Sonus", 1000000, 0, true, true, "xhigh/high/low/max/medium", "high", 8, false);
+            addQoder(m, "cmodel", "Cantus", 1000000, 0, true, true, "xhigh/high/low/max/medium", "high", 4, false);
+            addQoder(m, "qmodel_38max", "Qwen3.8-Max", 1000000, 0, true, true, "xhigh/low/medium", "xhigh", 0.2, true);
+            addQoder(m, "qfmodel", "Qwen3.8-Flash", 1000000, 0, true, true, "xhigh/low/medium", "medium", 0, true);
+            addQoder(m, "qmodel_latest", "Qwen3.7-Max", 1000000, 0, true, false, "", "", 0.1, false);
+            addQoder(m, "qmodel", "Qwen3.7-Plus", 1000000, 0, true, false, "", "", 0.04, false);
+            addQoder(m, "kmodel_latest", "Kimi-K3", 1000000, 0, true, false, "high/low/max", "max", 1.4, false);
+            addQoder(m, "kmodel", "Kimi-K2.8-Preview", 1000000, 0, true, false, "high/low/max", "max", 0.8, false);
+            addQoder(m, "gmodel", "GLM-5.3", 1000000, 0, true, true, "high/low/max", "max", 0.8, false);
+            addQoder(m, "gfmodel", "GLM-5.3-Flash", 1000000, 0, true, true, "high/max", "max", 0.1, false);
+            addQoder(m, "dmodel", "DeepSeek-V4-Pro", 1000000, 0, true, true, "high/max", "max", 0.5, false);
+            addQoder(m, "dfmodel", "DeepSeek-Flash", 1000000, 0, true, true, "high/max/low", "max", 0.1, false);
+            addQoder(m, "mmodel", "MiniMax-M3", 1000000, 0, true, false, "", "", 0.2, false);
+        }
         return m;
     }
 
     private static void addQoder(java.util.Map<String, ModelSpec> m, String id, String name,
                                  int ctx, int out, boolean images, boolean reasoning,
-                                 String efforts, double price, boolean free) {
+                                 String efforts, String defaultEffort, double price, boolean free) {
         ModelSpec s = new ModelSpec();
         s.name = name;
         s.contextWindow = ctx;
@@ -1090,6 +1164,7 @@ public class LoginProviders {
         } else if (reasoning) {
             s.efforts.add("default");
         }
+        s.defaultEffort = defaultEffort == null ? "" : defaultEffort;
         m.put(id, s);
     }
 
@@ -1127,27 +1202,40 @@ public class LoginProviders {
             //   而**不等于**当前账号的免费额度能用在它们上面。照抄它会把
             //   `GLM-5.2` / `GLM-5-Turbo` 摆进清单，用户选了却用不了。
             //
-            // 所以现在**优先按线上配置动态取**；拿不到才退回内置兜底，
-            // 而兜底也只用 startPlanPreview 那两项。
+            // 所以现在**优先按线上配置动态取**；拿不到才退回内置兜底。
             // 上游模型名**大小写敏感**，必须原样照抄。
-            out.addAll(ZcodeIdentity.startPlanModels());
+            //
+            // 2026-12-17 实测 `GET /api/v1/client/configs` 已不再下发
+            // `data.builtinModels`（改为 `configs.builtin_provider_config_json`
+            // 指向 CDN 的 provider 模板，当前 zai-api.builtinModelIds 为
+            // GLM-5.4 / GLM-5.3 / GLM-5.3-Flash）；`startPlanPreview` 仍只列
+            // 2 个免费额度模型。旧逻辑在 builtinModels 为空时先用 startPlan，
+            // 会漏掉 GLM-5.4。这里改用当前 fallback 三条为底，再补 startPlan
+            // 里可能新增的免费模型；若未来 builtinModels 恢复则仍以它优先。
+            out.addAll(ZcodeIdentity.builtinModels());
             if (out.isEmpty()) {
-                out.add("GLM-5.3");
-                out.add("GLM-5.3-Flash");
+                // 2026-12-14 按 dsh-our-free-model 的 ZCODE_FALLBACK_MODELS 对齐：
+                // 插件表是 GLM-5.4 / GLM-5.3-Flash / GLM-5.3 三条。
+                for (String id : new String[]{"GLM-5.4", "GLM-5.3-Flash", "GLM-5.3"}) {
+                    if (!out.contains(id)) out.add(id);
+                }
+                for (String id : ZcodeIdentity.startPlanModels()) {
+                    if (!out.contains(id)) out.add(id);
+                }
             }
         } else if (RACCOON.equals(loginType)) {
             out.addAll(raccoonBuiltinSpecs().keySet());
         } else if (QODER.equals(loginType) || QODER_CN.equals(loginType)) {
-            // 列**实测能出正文的**模型（两区域可用集不同，见 qoderUsableModels）。
+            // 3.1.0 起内置清单按区域来自插件的 fallbackModels（国际版 17 /
+            // 中国版 14）；不再把探测候选追加进来，保持与插件清单一致。
             out.addAll(qoderUsableModels(loginType));
-            // 再补「易排队」的模型：它们可能暂时点了失败，但必须可见 ——
-            // 否则用户不知道升级套餐能多用什么，只会以为网关少给了模型。
-            // 界面会在名字后标「繁忙」，见 ModelSpec.queueBadge()。
-            for (String id : qoderProbeCandidates(loginType)) {
-                if (!out.contains(id)) out.add(id);
-            }
         } else if (CODEARTS.equals(loginType)) {
             out.addAll(codeartsBuiltinSpecs().keySet());
+        } else if (MINIMAX.equals(loginType)) {
+            // MiniMax 有真实目录端点（`/mavis/api/v1/models`），这里只是兜底。
+            // 四个模型的思考形态各不相同（forced_on / switchable），
+            // 规格与可用性都由 MinimaxBridge 统一维护，避免两处漂移。
+            out.addAll(MinimaxBridge.builtinModels());
         }
         return out;
     }
@@ -1155,27 +1243,46 @@ public class LoginProviders {
     /**
      * Raccoon 的内置模型表（目录端点不可用时的兜底，**带积分倍率**）。
      *
-     * <p>数据来自上游 `model_catalog` 的真实下发（2026-11-04 实测）：
+     * <p>2026-12-17 用本机已登录 Raccoon 账号实时拉取
+     * `GET /api/web/llm/v2/model_catalog` 核对：chat 类共 12 条，其中
+     * `visible:true` 的 **9 条**如下（其余 3 条是内部隐藏模型）：
      * <pre>
-     * sn-sensenova-6-8-flash        SenseNova-6.8-Flash        x0（免费）
-     * sn-sensenova-6-8-flash-lite   SenseNova-6.8-Flash-Lite   x0（免费）
-     * sn-glm-5-3                    GLM-5-3                    x0.75
-     * sn-kimi-k3                    Kimi-K3                    x1
-     * sn-glm-5-3-flash              GLM-5-3-Flash              x0.2 → x0.1
-     * sn-deepseek-v4-1-flash        DeepSeek-V4.1-Flash        x0.25
+     * sn-sensenova-6-9-flash          SenseNova-6.9-Flash · 免费        ctx 1M / out 100K
+     * sn-sensenova-6-8-flash-lite     SenseNova-6.8-Flash-Lite · 免费   ctx 262144 / out 65536
+     * sn-qwen4-max                    Qwen4-Max · x0.75                 ctx 1M / out 100K
+     * sn-minimax-m4                   MiniMax-M4 · x1→x0.75             ctx 1M / out 262144
+     * sn-glm-5-4                      GLM-5.4 · x1                      ctx 1M / out 100K
+     * sn-kimi-k3-1-pro                Kimi-K3.1-Pro · x1                ctx 1M / out 100K
+     * sn-glm-5-3-flash                GLM-5.3-Flash · x0.2              ctx 1M / out 100K
+     * sn-deepseek-v4-1-flash-1017     DeepSeek-V4.1-Flash-1017 · x0.5→x0.25  ctx 1M / out 100K
+     * sn-deepseek-v4-1-flash-1214     DeepSeek-V4.1-Flash-1214 · x0.5→x0.45  ctx 1M / out 100K
      * </pre>
      *
-     * <p>⚠ `x1` 也要显示：用户明确要求「Kimi-K3 是一倍，1 倍也要显示倍率」，
-     * 否则会被当成「这个模型没有倍率信息」。
+     * <p>全部 `tags` 都含 `vision`，故 9 条一律支持图片；思考档位只有
+     * on / off 两档，默认 on（见 `applyModelParams` 里的
+     * `extra_body.thinking`）。展示名带倍率后缀（`· 免费` / `· x1` /
+     * `· x0.5→x0.25`），由 `raccoonDisplayName` 生成；`x1` 也必须显示。
      */
     public static java.util.Map<String, ModelSpec> raccoonBuiltinSpecs() {
         java.util.Map<String, ModelSpec> m = new java.util.LinkedHashMap<>();
-        addRaccoon(m, "sn-sensenova-6-8-flash", "SenseNova-6.8-Flash", 256000, 63999, "x0", "");
-        addRaccoon(m, "sn-sensenova-6-8-flash-lite", "SenseNova-6.8-Flash-Lite", 256000, 63999, "x0", "");
-        addRaccoon(m, "sn-glm-5-3", "GLM-5-3", 1000000, 100000, "x0.75", "");
-        addRaccoon(m, "sn-kimi-k3", "Kimi-K3", 1000000, 100000, "x1", "");
-        addRaccoon(m, "sn-glm-5-3-flash", "GLM-5-3-Flash", 1000000, 100000, "x0.2", "x0.1");
-        addRaccoon(m, "sn-deepseek-v4-1-flash", "DeepSeek-V4.1-Flash", 1000000, 100000, "x0.25", "");
+        addRaccoon(m, "sn-sensenova-6-9-flash", "SenseNova-6.9-Flash · 免费",
+                1000000, 100000, "x0", "");
+        addRaccoon(m, "sn-sensenova-6-8-flash-lite", "SenseNova-6.8-Flash-Lite · 免费",
+                262144, 65536, "x0", "");
+        addRaccoon(m, "sn-qwen4-max", "Qwen4-Max · x0.75",
+                1000000, 100000, "x0.75", "");
+        addRaccoon(m, "sn-minimax-m4", "MiniMax-M4 · x1→x0.75",
+                1000000, 262144, "x1", "x0.75");
+        addRaccoon(m, "sn-glm-5-4", "GLM-5.4 · x1",
+                1000000, 100000, "x1", "");
+        addRaccoon(m, "sn-kimi-k3-1-pro", "Kimi-K3.1-Pro · x1",
+                1000000, 100000, "x1", "");
+        addRaccoon(m, "sn-glm-5-3-flash", "GLM-5.3-Flash · x0.2",
+                1000000, 100000, "x0.2", "");
+        addRaccoon(m, "sn-deepseek-v4-1-flash-1017", "DeepSeek-V4.1-Flash-1017 · x0.5→x0.25",
+                1000000, 100000, "x0.5", "x0.25");
+        addRaccoon(m, "sn-deepseek-v4-1-flash-1214", "DeepSeek-V4.1-Flash-1214 · x0.5→x0.45",
+                1000000, 100000, "x0.5", "x0.45");
         return m;
     }
 
@@ -1185,9 +1292,14 @@ public class LoginProviders {
         s.name = name;
         s.contextWindow = ctx;
         s.maxOutput = out;
-        // Raccoon 没有逐条的模态字段；这两条实测能看图（见 README），
-        // 其它按文本处理，不臆造能力。
-        s.supportsImages = "sn-deepseek-v4-1-flash".equals(id) || "sn-glm-5-3-flash".equals(id);
+        // 插件 RACCOON_FALLBACK_MODELS 六条全是 supportsImage: true
+        // （含远端 tags 没写 vision 的两条 —— 插件用
+        // RACCOON_IMAGE_CAPABILITY_OVERRIDES 显式覆盖，实测能看图）。
+        s.supportsImages = true;
+        // 思考档位：只有 on / off，默认 on（插件 RACCOON_REASONING_EFFORTS）。
+        s.efforts.add("on");
+        s.efforts.add("off");
+        s.defaultEffort = "on";
         s.creditRate = rate == null ? "" : rate;
         s.discountedCreditRate = discounted == null ? "" : discounted;
         m.put(id, s);
@@ -1207,8 +1319,11 @@ public class LoginProviders {
             Spec spec = specOf(RACCOON);
             if (spec == null || channel == null || channel.accessToken.isEmpty()) return out;
             String url = spec.endpoint + "/api/web/llm/v2/model_catalog";
-            JSONObject body = requestJsonWithHeaders("GET", url, spec, channel, null, 20_000,
-                    new String[][]{{"X-Raccoon-Language", "zh"}});
+            // 插件 fetchModels 是**手写的头**：只有公共四条，没有平台/版本/设备三头。
+            // 目录是「读能力」接口，上游不按客户端版本区分，别多送。
+            // 目录手写头：无 Content-Type、无平台/版本/设备
+            JSONObject body = requestRaccoon("GET", url, channel, null, 20_000,
+                    false, null, false);
             return parseRaccoonCatalog(body);
         } catch (Exception e) {
             return out;
@@ -1269,6 +1384,139 @@ public class LoginProviders {
     /** CodeArts 的模型清单端点（需 AK/SK 签名）。 */
     private static final String CODEARTS_MODELS_URL =
             "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin";
+
+    /**
+     * 拉 MiniMax 的真实模型目录（Bearer OAuth 令牌）。
+     *
+     * <h3>响应结构</h3>
+     * <pre>
+     * GET {agent.minimax.cn}/mavis/api/v1/models?region=cn&amp;buildEnv=prod
+     * → { "data": [ { "id": "MiniMax-M3", "name": "M3",
+     *                 "limit": {"context": 1000000, "output": 128000},
+     *                 "context_window_options": [200000, 1000000],
+     *                 "modalities": {"input": ["text","image"]},
+     *                 "effort_options": ["low","medium","high"],
+     *                 "default_effort": "medium",
+     *                 "thinking_config": {"mode": "forced_on"} } ] }
+     * </pre>
+     * 也可能直接是数组或 `{models:[…]}` —— 三种形态都认（上游版本间变过）。
+     *
+     * <h3>两个取值规则</h3>
+     * <ul>
+     *   <li>`context_window_options` 有值就取**最大值**当窗口：那是这个模型
+     *       能开到的上限，用户要的就是这个；</li>
+     *   <li>窗口拿不到时填 **0 而不是编一个数** —— 界面据此显示「未知」，
+     *       不会把 1M 的模型标成 180K。</li>
+     * </ul>
+     *
+     * @return 清单（失败时为空 Catalog，调用方退回内置表）
+     */
+    public static Catalog fetchMinimaxModels(Channel channel) {
+        Catalog out = new Catalog();
+        try {
+            String url = MinimaxBridge.CHAT_BASE + MinimaxBridge.MODELS_PATH
+                    + "?region=" + MinimaxBridge.REGION
+                    + "&buildEnv=" + MinimaxBridge.BUILD_ENV;
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            try {
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(20_000);
+                conn.setReadTimeout(20_000);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("Authorization", "Bearer " + channel.accessToken);
+                conn.setRequestProperty("User-Agent", MinimaxBridge.USER_AGENT);
+                // 指纹伪装：MiniMax 的 Go 客户端画像，实际不补头（见 Fingerprint）
+                Fingerprint.apply(conn, channel);
+                int status = conn.getResponseCode();
+                InputStream in = status >= 200 && status < 300
+                        ? conn.getInputStream() : conn.getErrorStream();
+                String text = in == null ? "" : new String(readAllBytes(in), StandardCharsets.UTF_8);
+                if (status < 200 || status >= 300) return out;
+                JSONObject root = new JSONObject(text);
+                org.json.JSONArray arr = root.optJSONArray("data");
+                if (arr == null) arr = root.optJSONArray("models");
+                if (arr == null) {
+                    // 直接是数组的形态
+                    if (text.trim().startsWith("[")) arr = new org.json.JSONArray(text);
+                }
+                if (arr == null) return out;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject m = arr.optJSONObject(i);
+                    if (m == null) continue;
+                    String id = m.optString("id", m.optString("name", "")).trim();
+                    if (id.isEmpty()) continue;
+                    if (!out.ids.contains(id)) out.ids.add(id);
+                    out.specs.put(id, minimaxSpecOf(m, id));
+                }
+            } finally {
+                conn.disconnect();
+            }
+        } catch (Exception ignore) {
+            // 拉不到就退内置表，由 ModelCatalog 说明来源
+        }
+        return out;
+    }
+
+    /** 把上游一条模型声明转成 {@link ModelSpec}。 */
+    private static ModelSpec minimaxSpecOf(JSONObject m, String id) {
+        ModelSpec s = new ModelSpec();
+        s.name = m.optString("name", id);
+        JSONObject limit = m.optJSONObject("limit");
+        int limitCtx = limit == null ? 0 : limit.optInt("context", 0);
+        int limitOut = limit == null ? 0 : limit.optInt("output", 0);
+        int maxCtx = 0;
+        org.json.JSONArray opts = m.optJSONArray("context_window_options");
+        if (opts != null) {
+            for (int k = 0; k < opts.length(); k++) {
+                // ⚠ 用 opt() + 类型判断，不直接用 optInt(index, default)：
+                //   桌面验证用的 org.json 替身没有那个重载，而这一步必须是
+                //   「上游给了非数字就跳过」，不能抛异常把整条目录丢掉。
+                Object raw = opts.opt(k);
+                int v = 0;
+                if (raw instanceof Number) v = ((Number) raw).intValue();
+                else if (raw instanceof String) {
+                    try {
+                        v = Integer.parseInt(((String) raw).trim());
+                    } catch (NumberFormatException ignore) {
+                        v = 0;
+                    }
+                }
+                if (v > maxCtx) maxCtx = v;
+            }
+        }
+        s.contextWindow = maxCtx > 0 ? maxCtx : limitCtx;
+        s.maxOutput = limitOut;
+        JSONObject modalities = m.optJSONObject("modalities");
+        if (modalities != null) {
+            org.json.JSONArray inputs = modalities.optJSONArray("input");
+            if (inputs != null) {
+                for (int k = 0; k < inputs.length(); k++) {
+                    if ("image".equals(inputs.optString(k, ""))) {
+                        s.supportsImages = true;
+                        break;
+                    }
+                }
+            }
+        }
+        org.json.JSONArray efforts = m.optJSONArray("effort_options");
+        if (efforts != null) {
+            for (int k = 0; k < efforts.length(); k++) {
+                String e = efforts.optString(k, "").trim();
+                if (!e.isEmpty() && !s.efforts.contains(e)) s.efforts.add(e);
+            }
+        }
+        s.defaultEffort = m.optString("default_effort", "");
+        return s;
+    }
+
+    /** 读尽输入流（本类内部的字节级版本，避免跨类私有方法）。 */
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
 
     /**
      * CodeArts 聊天端点的 `max_tokens` 服务端硬上限。
@@ -1410,38 +1658,50 @@ public class LoginProviders {
     /**
      * CodeArts 的内置模型表（清单端点不可用时的兜底）。
      *
-     * <p>来自 CodeArts 客户端 `DEFAULT_MODELS` 与 `CONTEXT_WINDOWS`（实测）。
+     * <p>2026-12-16 用本机 `dsh-codearts@1.4.22` 的 `discoverModels()` 向上游
+     * 实时查询确认：当前目录共 **9 个**（builtin + agent 两路成功；benefit
+     * 源当时返回 404 APIG.0101）。旧快照里的 GLM-5.1 / GLM-5 / openpangu-2.0-*
+     * / kimi-* 等已不在当前目录；这里逐条保留上游当前返回的 id / 名称 / 窗口 /
+     * 输出上限 / 图片能力 / 倍率 / 思考档位。
      */
     public static java.util.Map<String, ModelSpec> codeartsBuiltinSpecs() {
         java.util.Map<String, ModelSpec> m = new java.util.LinkedHashMap<>();
-        // 倍率来自上游 `/v1/model/builtin` 的 `credit[].ratio_display`（实测 2026-11-04）；
-        // 这里只是兜底值，刷新模型时会被上游真实值覆盖。
-        addCodeArts(m, "GLM-5.2", "GLM-5.2", 202752, true, "x0.7");
-        addCodeArts(m, "GLM-5.1", "GLM-5.1", 0, true, "x1.2");
-        addCodeArts(m, "GLM-5", "GLM-5", 0, true, "x1.2");
-        addCodeArts(m, "glm-5.3-flash", "GLM-5.3-Flash", 1048576, true, "x0.08");
-        addCodeArts(m, "openpangu-2.0-flash", "openPangu-2.0-Flash", 0, false, "x0.32");
-        addCodeArts(m, "openpangu-2.0-pro", "openPangu-2.0-Pro", 0, false, "x0.7");
-        addCodeArts(m, "deepseek-v4-flash", "DeepSeek-V4-Flash", 1048576, true, "x0.18");
-        addCodeArts(m, "deepseek-v4-pro", "DeepSeek-V4-Pro", 1048576, true, "x0.79");
-        addCodeArts(m, "deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", 1000000, true, "x0.18");
+        addCodeArts(m, "deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017",
+                1048576, 65536, true, "low/high/max", "high", "x0.18");
+        addCodeArts(m, "GLM-5.2", "GLM-5.2",
+                202752, 65536, true, "high/max", "high", "x0.7");
+        addCodeArts(m, "glm-5.2-sft-harmony", "GLM-5.2-ArkTS-SPARK",
+                202752, 65535, false, "high/max", "high", "x0.7");
+        addCodeArts(m, "glm-5.3", "GLM-5.3",
+                1048576, 65536, false, "low/high/max", "high", "x0.79");
+        addCodeArts(m, "glm-5.3-flash", "GLM-5.3-Flash",
+                1048576, 65536, true, "low/high/max", "high", "x0.08");
+        addCodeArts(m, "kimi-k3", "Kimi-K3",
+                1048576, 65536, true, "low/high/max", "high", "x2.38");
+        addCodeArts(m, "kimi-k3.1-pro", "Kimi-K3.1-Pro",
+                1048576, 65536, true, "low/high/max", "high", "x1.63");
+        addCodeArts(m, "openpangu-2.1-pro", "OpenPangu-2.1-Pro",
+                524288, 65535, false, "", "", "x0.07");
+        addCodeArts(m, "speed", "智速模式",
+                1048576, 65536, false, "", "", "");
         return m;
     }
 
     private static void addCodeArts(java.util.Map<String, ModelSpec> m, String id, String name,
-                                    int ctx, boolean reasoning) {
-        addCodeArts(m, id, name, ctx, reasoning, "");
-    }
-
-    private static void addCodeArts(java.util.Map<String, ModelSpec> m, String id, String name,
-                                    int ctx, boolean reasoning, String creditRate) {
+                                    int ctx, int out, boolean images,
+                                    String efforts, String defaultEffort, String creditRate) {
         ModelSpec s = new ModelSpec();
         s.name = name;
         s.contextWindow = ctx;
-        // CodeArts 的模型都支持工具调用；图片能力上游未逐条声明，按客户端的
-        // 默认表保守处理（不标支持，避免误导）
-        s.supportsImages = false;
-        if (reasoning) s.efforts.add("default");
+        s.maxOutput = out;
+        s.supportsImages = images;
+        if (efforts != null && !efforts.isEmpty()) {
+            for (String e : efforts.split("/")) {
+                String one = e.trim();
+                if (!one.isEmpty() && !s.efforts.contains(one)) s.efforts.add(one);
+            }
+        }
+        s.defaultEffort = defaultEffort == null ? "" : defaultEffort;
         s.creditRate = creditRate == null ? "" : creditRate;
         m.put(id, s);
     }
@@ -1499,6 +1759,20 @@ public class LoginProviders {
                     if (header != null && header.length >= 2) conn.setRequestProperty(header[0], header[1]);
                 }
             }
+            // 指纹伪装：按**该渠道**的画像补齐（登录链路也一样 —— 上游对
+            // 「用哪个客户端登录」的判断与聊天链路是同一套画像）。
+            // 只补不改：上面那些 X-Domain / X-Product / 身份三态头一律不动。
+            if (credential != null) {
+                Fingerprint.apply(conn, credential);
+            } else {
+                // 登录早期还没有渠道对象（auth/state 那一步），只能按 spec 的
+                // loginType 取画像；此时目标是「登录用的客户端与聊天用的是同一个」。
+                for (String[] h : Fingerprint.extraFor(spec == null ? "" : spec.loginType)) {
+                    if (h != null && h.length >= 2 && conn.getRequestProperty(h[0]) == null) {
+                        conn.setRequestProperty(h[0], h[1]);
+                    }
+                }
+            }
             if (body != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -1514,6 +1788,180 @@ public class LoginProviders {
                 if (status == 401) throw new IOException("HTTP 401（凭据无效或已过期）");
                 throw new IOException("HTTP " + status + "（响应为空）");
             }
+            try {
+                return new JSONObject(text);
+            } catch (Exception e) {
+                throw new IOException("响应不是 JSON（HTTP " + status + "）："
+                        + text.substring(0, Math.min(200, text.length())));
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Raccoon 专用请求：**只发插件那一组头**，不多不少。
+     *
+     * <p>2026-12-14 按 dsh-our-free-model 的 `raccoon.ts` / `raccoon-credits.ts`
+     * 对齐。插件里**存在两套**头，不能混用：
+     *
+     * <pre>
+     * 公共四条（两套都有）：
+     *   Accept: application/json
+     *   Content-Type: application/json
+     *   Authorization: Bearer &lt;access_token&gt;
+     *   X-Org-Code: &lt;office_identity，个人账号是空串也照发&gt;
+     *   X-Raccoon-Language: zh
+     *
+     * 只有积分/账号接口额外带（{@code raccoonHeaders(cred, {platform, version})}）：
+     *   X-Client-Platform: desktop-windows
+     *   X-Client-Version: v1.0.35
+     *   X-Client-Device-ID: &lt;device_id&gt;（有才发）
+     * </pre>
+     *
+     * <p>而**模型目录**（`fetchModels`）在插件里是手写的头，只有公共四条 ——
+     * 既没有平台也没有版本。这个差别不是笔误：目录是「读能力」接口，
+     * 上游不按客户端版本区分。
+     *
+     * <p>**为什么不能复用 {@link #requestJsonWithHeaders}**：那个函数会额外发
+     * {@code User-Agent} / {@code X-Domain} / {@code X-Product-Code} /
+     * {@code X-Product} / {@code X-Enterprise-Id} 等 WorkBuddy 契约头 ——
+     * Raccoon 的官方客户端一个都不发。混进来就成了「聊天像 Raccoon、
+     * 目录像 WorkBuddy」的破绽。
+     *
+     * @param clientHeaders 是否带平台/版本两头（积分 true；账号信息、模型目录 false）
+     * @param deviceId      设备标识；非空就发，**与 clientHeaders 无关**（插件语义）
+     */
+    public static JSONObject requestRaccoon(String method, String url, Channel channel,
+                                            String body, int timeoutMs,
+                                            boolean clientHeaders, String deviceId) throws IOException {
+        return requestRaccoon(method, url, channel, body, timeoutMs, clientHeaders, deviceId, true);
+    }
+
+    /**
+     * 带 Content-Type 开关的重载。
+     *
+     * <p>2026-12-15 按插件再次细分：
+     * <ul>
+     *   <li>`user_info` / 积分走 `raccoonHeaders()`：**连 GET 也带 Content-Type**；</li>
+     *   <li>模型目录是手写头：**没有 Content-Type**、没有平台/版本/设备；</li>
+     *   <li>聊天 `headers()`：Content-Type 有、平台有，没有版本/设备。</li>
+     * </ul>
+     * 所以 Content-Type 不能简单按「有没有 body」判断。
+     *
+     * @param contentType 是否发 Content-Type: application/json（仅目录为 false）
+     */
+    public static JSONObject requestRaccoon(String method, String url, Channel channel,
+                                            String body, int timeoutMs,
+                                            boolean clientHeaders, String deviceId,
+                                            boolean contentType) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("Accept", "application/json");
+            if (contentType) conn.setRequestProperty("Content-Type", "application/json");
+            Spec raccoonSpec = specOf(RACCOON);
+            conn.setRequestProperty("User-Agent", raccoonSpec == null
+                    ? "Raccoon Work/1.0.35 (Windows)" : raccoonSpec.userAgent);
+            conn.setRequestProperty("Authorization", "Bearer "
+                    + (channel == null || channel.accessToken == null ? "" : channel.accessToken));
+            conn.setRequestProperty("X-Org-Code",
+                    channel == null || channel.officeIdentity == null ? "" : channel.officeIdentity);
+            conn.setRequestProperty("X-Raccoon-Language", "zh");
+            if (clientHeaders) {
+                conn.setRequestProperty("X-Client-Platform", RACCOON_CLIENT_PLATFORM);
+                conn.setRequestProperty("X-Client-Version", RACCOON_CLIENT_VERSION);
+            }
+            // 插件里 device_id 只要存在就追加，与是否传 platform/version 无关
+            if (deviceId != null && !deviceId.isEmpty()) {
+                conn.setRequestProperty("X-Client-Device-ID", deviceId);
+            }
+            if (body != null) {
+                conn.setDoOutput(true);
+                OutputStream os = conn.getOutputStream();
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                os.close();
+            }
+            int status = conn.getResponseCode();
+            InputStream is = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String text = is == null ? "" : new String(readAll(is), StandardCharsets.UTF_8);
+            if (text.trim().isEmpty()) {
+                if (status == 401) throw new IOException("HTTP 401（凭据无效或已过期）");
+                throw new IOException("HTTP " + status + "（响应为空）");
+            }
+            try {
+                return new JSONObject(text);
+            } catch (Exception e) {
+                throw new IOException("响应不是 JSON（HTTP " + status + "）："
+                        + text.substring(0, Math.min(200, text.length())));
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Qoder `sash`（签到活动 / 积分）专用请求：**只发插件那组头**。
+     *
+     * <p>2026-12-15 按 dsh-our-free-model 的 `qoder-credits.ts` 对齐：
+     * <pre>
+     *   Accept: application/json
+     *   Authorization: Bearer &lt;access_token&gt;
+     *   Cosy-ClientType: 10          ← 桌面 app 身份，与聊天的 5 / cli 不是一套
+     *   User-Agent: Qoder
+     *   Content-Type: application/json   ← 只有带 body 的 POST 才发
+     * </pre>
+     *
+     * <p>⚠ 这几条必须与聊天严格分开：旧实现复用
+     * {@link #requestJsonWithHeaders}，会额外发出 WorkBuddy 的
+     * {@code X-Domain} / {@code X-Product-Code} / {@code X-Product} /
+     * {@code X-No-*} / {@code X-Enterprise-Id} 等一批官方 Qoder 客户端
+     * 从不会发的头 —— 「签到像 WorkBuddy、聊天像 Qoder」是可被关联的特征。
+     *
+     * <p>⚠ 刻意**不发** `Cosy-MachineToken` / `Cosy-MachineType`：插件只在
+     * 本机存在 `machine_token.json` 时追加，而 Android 上没有该文件。
+     * 不加机器头就是官方在没有机器令牌时的真实行为。
+     *
+     * @param body 为 null 表示无请求体（GET）；空串表示**带 0 字节 body 的 POST**
+     *             （领取活动接口要求如此），二者必须区分
+     */
+    public static JSONObject requestQoderSash(String method, String url, Channel channel,
+                                              String body, int timeoutMs) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer "
+                    + (channel == null || channel.accessToken == null ? "" : channel.accessToken));
+            conn.setRequestProperty("Cosy-ClientType", QODER_SASH_CLIENT_TYPE);
+            conn.setRequestProperty("User-Agent", QODER_SASH_USER_AGENT);
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                OutputStream os = conn.getOutputStream();
+                os.write(bytes);
+                os.flush();
+                os.close();
+            }
+            int status = conn.getResponseCode();
+            InputStream is = status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String text = is == null ? "" : new String(readAll(is), StandardCharsets.UTF_8);
+            if (status < 200 || status >= 300) {
+                // 抛出带 HTTP 状态码的异常：RiskGuard.statusFromMessage 才能据此
+                // 把 429 / 3012 等识别成限流或风控
+                throw new IOException("HTTP " + status
+                        + (text.trim().isEmpty() ? "（响应为空）" : "：" + text.substring(0, Math.min(200, text.length()))));
+            }
+            if (text.trim().isEmpty()) throw new IOException("HTTP " + status + "（响应为空）");
             try {
                 return new JSONObject(text);
             } catch (Exception e) {

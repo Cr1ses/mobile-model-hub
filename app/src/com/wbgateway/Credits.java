@@ -179,7 +179,10 @@ public final class Credits {
                 || LoginProviders.ZCODE.equals(loginType)
                 // CodeArts 有积分接口（`/snap-manager/v1/statistics/plugin`，AK/SK 签名）。
                 // 之前写「没有查询接口」是错的，见 queryCodeArts 的注释。
-                || LoginProviders.CODEARTS.equals(loginType);
+                || LoginProviders.CODEARTS.equals(loginType)
+                // MiniMax 有积分明细接口（`/minimax-cloud/api/v1/credit/details`）。
+                // 端点存在性已实测（无令牌 400 / 假令牌 401）。
+                || LoginProviders.MINIMAX.equals(loginType);
     }
 
     /** 不支持时的原因说明（每个渠道如实写清，不留一句泛泛的「不支持」）。 */
@@ -327,6 +330,8 @@ public final class Credits {
                 result = queryZcode(channel);
             } else if (LoginProviders.CODEARTS.equals(channel.loginType)) {
                 result = queryCodeArts(channel);
+            } else if (LoginProviders.MINIMAX.equals(channel.loginType)) {
+                result = queryMinimax(channel);
             } else {
                 result = Result.fail(unsupportedReason(channel.loginType));
             }
@@ -471,16 +476,14 @@ public final class Credits {
     // -----------------------------------------------------------------------
 
     private static Result queryQoder(Channel channel) throws java.io.IOException {
-        LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
-        if (spec == null) return Result.fail("未知登录类型");
-
         // Qoder 的积分走 openApiBase（与推理端点不同）。
         // 基址从 Spec 取而不是在这里三写一遍 ternary ——
         // 国际版/中国版各写一份，加区域或换域名时必漏一处。
         String url = LoginProviders.qoderOpenApiBase(channel.loginType) + "/sash/api/v2/me/usage";
 
-        JSONObject resp = LoginProviders.requestJsonWithHeaders("GET", url, spec, channel,
-                null, TIMEOUT_MS, new String[][]{{"Cosy-ClientType", "10"}});
+        // 专用请求：只发 sash 那组头，不带 WorkBuddy 的 X-Domain / X-Product 等
+        JSONObject resp = LoginProviders.requestQoderSash("GET", url, channel,
+                null, TIMEOUT_MS);
 
         String displayMode = resp.optString("displayMode", "");
         if ("enterprise".equals(displayMode)) return Result.fail("企业账号不显示积分");
@@ -517,9 +520,8 @@ public final class Credits {
             LoginProviders.Spec spec = LoginProviders.specOf(channel.loginType);
             if (spec == null) return "";
             String base = LoginProviders.qoderOpenApiBase(channel.loginType);
-            JSONObject resp = LoginProviders.requestJsonWithHeaders("GET",
-                    base + "/sash/api/v2/me/usage", spec, channel, null, timeoutMs,
-                    new String[][]{{"Cosy-ClientType", "10"}});
+            JSONObject resp = LoginProviders.requestQoderSash("GET",
+                    base + "/sash/api/v2/me/usage", channel, null, timeoutMs);
             JSONObject usage = resp.optJSONObject("qoderUsage");
             if (usage == null) return "";
             return usage.optString("userId", "");
@@ -627,7 +629,10 @@ public final class Credits {
         if (spec == null) return Result.fail("未知登录类型");
         String url = "https://xiaohuanxiong.com/api/web/points/v1/balance";
 
-        JSONObject resp = LoginProviders.requestJson("GET", url, spec, channel, null, TIMEOUT_MS);
+        // 积分接口用插件的 `raccoonHeaders(cred, {platform, version})` ——
+        // 带平台/版本（设备 ID 有才带）。模型目录那条不带，见 fetchRaccoonModels。
+        JSONObject resp = LoginProviders.requestRaccoon("GET", url, channel, null,
+                TIMEOUT_MS, true, channel.raccoonDeviceId);
         JSONObject data = resp.optJSONObject("data");
         if (data == null) data = resp;
         if (!data.has("available_points")) return Result.fail("积分响应缺少 available_points");
@@ -649,6 +654,119 @@ public final class Credits {
             packages.add(new Package("可用积分", available, "points", false, 0));
         }
         return new Result(true, available, "points", packages, 0, "");
+    }
+
+    /**
+     * MiniMax 的积分明细。
+     *
+     * <h3>协议（与参考实现对齐；**未做 200 响应实测**，见下方说明）</h3>
+     *
+     * <pre>
+     * GET {agent.minimax.cn}/minimax-cloud/api/v1/credit/details
+     *   Authorization: Bearer &lt;OAuth access_token&gt;
+     * → {"data":{"details":[{"remaining_amount":12345, "expired_at":…}, …],
+     *           "total_count":N}}
+     * </pre>
+     *
+     * <p>⚠ **如实说明验证程度**：这个端点的存在性已实测（不带令牌 400、
+     * 带假令牌 401），但响应字段取自参考实现 —— 本机没有真实 MiniMax 账号，
+     * 所以 200 响应的具体形状**没有实测过**。因此这里只做一件事：
+     * 把 `details[].remaining_amount` **相加**给出总数，
+     * 拿不到这个字段就如实报错，**绝不拿 `total_count` 当余额**。
+     *
+     * <p>为什么特别强调这一点：参考实现的注释里明确记着一个同类缺陷 ——
+     * `total_count` 被误读成余额，在已知样本上「恰好符合预期」，
+     * 于是错误一直没被发现。余额与「条数」是两件完全不同的事。
+     */
+    private static Result queryMinimax(Channel channel) throws java.io.IOException {
+        String url = MinimaxBridge.CHAT_BASE + MinimaxBridge.CREDIT_PATH;
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(TIMEOUT_MS);
+            conn.setReadTimeout(TIMEOUT_MS);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + channel.accessToken);
+            conn.setRequestProperty("User-Agent", MinimaxBridge.USER_AGENT);
+            // 指纹伪装：积分查询也是打上游的一条路径，同一套画像
+            Fingerprint.apply(conn, channel);
+            int status = conn.getResponseCode();
+            java.io.InputStream in = status >= 200 && status < 300
+                    ? conn.getInputStream() : conn.getErrorStream();
+            String text = in == null ? "" : new String(readAllBytes(in),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            if (status < 200 || status >= 300) {
+                return Result.fail(MinimaxBridge.describeError(status, text));
+            }
+            JSONObject root;
+            try {
+                root = new JSONObject(text);
+            } catch (Exception e) {
+                return Result.fail("MiniMax 额度响应无法解析：" + truncateText(text, 160));
+            }
+            JSONObject data = root.optJSONObject("data");
+            if (data == null) data = root;
+
+            org.json.JSONArray details = data.optJSONArray("details");
+            if (details == null) {
+                // 不拿 total_count 冒充余额 —— 它是「明细条数」
+                return Result.fail("MiniMax 额度响应里没有 details 明细"
+                        + "（该账号可能没有积分体系，或接口结构已变）");
+            }
+            double total = 0;
+            List<Package> packages = new ArrayList<>();
+            for (int i = 0; i < details.length(); i++) {
+                JSONObject e = details.optJSONObject(i);
+                if (e == null) continue;
+                double remaining = num(e, "remaining_amount");
+                if (remaining < 0) remaining = 0;
+                total += remaining;
+                String label = e.optString("name", e.optString("label", ""));
+                if (label.isEmpty()) label = "积分包 " + (i + 1);
+                long exp = longOf(e, "expired_at");
+                packages.add(new Package(label, remaining, "credits", false, exp));
+            }
+            if (packages.isEmpty()) {
+                return Result.fail("MiniMax 额度明细为空");
+            }
+            return new Result(true, total, "credits", packages, 0, "");
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignore) {}
+            }
+        }
+    }
+
+    /** 读长整数字段（支持数字与数字字符串），缺失返回 0。 */
+    private static long longOf(JSONObject o, String key) {
+        if (o == null || !o.has(key)) return 0L;
+        Object raw = o.opt(key);
+        if (raw instanceof Number) return ((Number) raw).longValue();
+        if (raw instanceof String) {
+            try {
+                return Long.parseLong(((String) raw).trim());
+            } catch (NumberFormatException e) {
+                return 0L;
+            }
+        }
+        return 0L;
+    }
+
+    /** 读尽输入流（本类内部的字节级版本）。 */
+    private static byte[] readAllBytes(java.io.InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    /** 截断到 n 个字符（错误文案用）。 */
+    private static String truncateText(String s, int n) {
+        if (s == null) return "";
+        String t = s.replaceAll("\\s+", " ").trim();
+        return t.length() <= n ? t : t.substring(0, n) + "…";
     }
 
     // -----------------------------------------------------------------------

@@ -197,6 +197,10 @@ public class ZcodeLoginActivity extends Activity {
             a.session = session;
             a.setHint("在下方页面登录，完成后自动识别");
             a.webView.loadUrl(session.loginUrl);
+            // 2026-12-14：新流程是 CLI 授权流（oauth/cli/init + poll），
+            // **没有 code 回调** —— 必须自己开轮询，否则页面登录成功后
+            // App 永远不知道该结束了。
+            a.schedulePoll(session.pollIntervalMs);
         }
     }
 
@@ -239,7 +243,13 @@ public class ZcodeLoginActivity extends Activity {
         return OAuthCallback.queryParam(url, key);
     }
 
-    /** 后台用 code 换 token。 */
+    /**
+     * 一轮授权轮询。
+     *
+     * <p>2026-12-14 起这条同时服务于两种触发：旧流程的「粘 code 换 token」
+     * 与 CLI 授权流的定时轮询。`code` 传 null 即轮询模式 ——
+     * {@link ChannelLogin#poll} 内部按 `flowId` 查状态，不依赖 code。
+     */
     private static final class ExchangeTask implements Runnable {
         private final WeakReference<ZcodeLoginActivity> ref;
         private final String code;
@@ -257,12 +267,35 @@ public class ZcodeLoginActivity extends Activity {
                 ChannelLogin.PollResult r = ChannelLogin.poll(a.session, code);
                 if (r.channel != null) {
                     a.ui.post(new DeliverTask(a, r.channel));
+                } else if (r.terminal) {
+                    // 终态失败（上游明确拒绝 / 超时）才算错，别把「还在等」当失败
+                    a.ui.post(new ShowErrorTask(a, r.message.isEmpty() ? "登录失败" : r.message));
                 } else {
-                    a.ui.post(new ShowErrorTask(a, r.message.isEmpty() ? "换取凭据失败" : r.message));
+                    // 仍在等待：按服务器给的间隔继续轮询
+                    a.ui.post(new ReschedulePollTask(a, a.session.pollIntervalMs));
                 }
             } catch (Exception e) {
-                a.ui.post(new ShowErrorTask(a, "换取凭据失败：" + e.getMessage()));
+                // 网络抖动不该终止整条登录，继续等下一轮
+                a.ui.post(new ReschedulePollTask(a, 2000L));
             }
+        }
+    }
+
+    /** 回到 UI 线程安排下一轮轮询。 */
+    private static final class ReschedulePollTask implements Runnable {
+        private final WeakReference<ZcodeLoginActivity> ref;
+        private final long delayMs;
+
+        ReschedulePollTask(ZcodeLoginActivity a, long delayMs) {
+            this.ref = new WeakReference<>(a);
+            this.delayMs = delayMs <= 0 ? 2000L : delayMs;
+        }
+
+        @Override
+        public void run() {
+            ZcodeLoginActivity a = ref.get();
+            if (a == null || a.finished) return;
+            a.schedulePoll(delayMs);
         }
     }
 
@@ -312,6 +345,18 @@ public class ZcodeLoginActivity extends Activity {
 
     void setHint(String text) {
         if (hint != null) hint.setText(text);
+    }
+
+    /**
+     * 安排下一轮授权轮询。
+     *
+     * <p>`delayMs` 用服务器给的 `poll_interval_sec`（插件同款），而不是写死一个
+     * 值：上游会把间隔调长来限流，硬编码短间隔等于自己制造 429。
+     */
+    void schedulePoll(long delayMs) {
+        if (finished) return;
+        long delay = delayMs <= 0 ? 2000L : delayMs;
+        ui.postDelayed(new ExchangeTask(this, null), delay);
     }
 
     void updateLoadProgress(int percent) {
