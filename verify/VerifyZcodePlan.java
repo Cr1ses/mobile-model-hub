@@ -189,21 +189,27 @@ public class VerifyZcodePlan {
 
         System.out.println();
         System.out.println("=== 7. 身份头：三条链路必须发同一套（按 dsh-our-free-model 规格）===");
-        String[][] hdrs = ZcodeIdentity.headers("3.14.3", "11111111-2222-4333-8444-555555555555");
+        String[][] hdrs = ZcodeIdentity.headers("4.0.0", "11111111-2222-4333-8444-555555555555");
         java.util.Map<String, String> map = new java.util.HashMap<>();
         for (String[] h : hdrs) map.put(h[0], h[1]);
         check("有 X-Device-Mid（缺它会被判非官方客户端）",
                 "11111111-2222-4333-8444-555555555555".equals(map.get("X-Device-Mid")),
                 String.valueOf(map.get("X-Device-Mid")));
-        // 插件 buildZcodeHeaders 里**没有** X-ZCode-Agent / X-Title ——
-        // 旧实现多发的两个头已按插件规格移除。
-        check("不再发插件没有的 X-ZCode-Agent", !map.containsKey("X-ZCode-Agent"),
+        // 2026-12-24 按 dsh-our-free-model@3.2.6 buildZcodeHeaders 重新对齐：
+        // 插件又发了 X-ZCode-Agent / X-Title，且 X-Release-Channel 改为 production。
+        check("发 X-ZCode-Agent = glm（3.2.6 插件同款）", "glm".equals(map.get("X-ZCode-Agent")),
                 String.valueOf(map.get("X-ZCode-Agent")));
-        check("不再发插件没有的 X-Title", !map.containsKey("X-Title"),
+        check("发 X-Title = Z Code@cli（3.2.6 插件同款）", "Z Code@cli".equals(map.get("X-Title")),
                 String.valueOf(map.get("X-Title")));
+        check("X-Release-Channel = production（3.2.6 插件已从 stable 改）",
+                "production".equals(map.get("X-Release-Channel")),
+                String.valueOf(map.get("X-Release-Channel")));
+        check("有 X-Os-Version（插件 os.release() 同款，Windows 值）",
+                "10.0.22631".equals(map.get("X-Os-Version")),
+                String.valueOf(map.get("X-Os-Version")));
         check("有 X-Os-Category", "windows".equals(map.get("X-Os-Category")),
                 String.valueOf(map.get("X-Os-Category")));
-        check("User-Agent 带版本", "ZCode/3.14.3".equals(map.get("User-Agent")),
+        check("User-Agent 带版本", "ZCode/4.0.0".equals(map.get("User-Agent")),
                 String.valueOf(map.get("User-Agent")));
         check("X-Platform 是 win32-x64（插件 zcodePlatformKey 的桌面值）",
                 "win32-x64".equals(map.get("X-Platform")),
@@ -217,7 +223,20 @@ public class VerifyZcodePlan {
         check("带 anthropic-version（插件 buildZcodeHeaders 同款）",
                 "2023-06-01".equals(map.get("anthropic-version")),
                 String.valueOf(map.get("anthropic-version")));
-        check("设置里关掉后允许不带设备头", ZcodeIdentity.headers("3.14.3", "").length < hdrs.length, "");
+        check("设置里关掉后允许不带设备头", ZcodeIdentity.headers("4.0.0", "").length < hdrs.length, "");
+
+        System.out.println();
+        System.out.println("=== 7b. 版本号口径（插件 3.2.6 resolveZcodeAppVersion 同款）===");
+        check("兜底版本已升到 4.0.0", "4.0.0".equals(ZcodeIdentity.FALLBACK_VERSION),
+                ZcodeIdentity.FALLBACK_VERSION);
+        check("major<4 的线上版本被拒绝（3.14.3 → 4.0.0）",
+                "4.0.0".equals(ZcodeIdentity.resolveAppVersion("3.14.3")),
+                ZcodeIdentity.resolveAppVersion("3.14.3"));
+        check("空值回退 4.0.0", "4.0.0".equals(ZcodeIdentity.resolveAppVersion("")), "");
+        check("非数字回退 4.0.0", "4.0.0".equals(ZcodeIdentity.resolveAppVersion("abc")), "");
+        check("major>=4 原样保留（4.1.2）",
+                "4.1.2".equals(ZcodeIdentity.resolveAppVersion("4.1.2")),
+                ZcodeIdentity.resolveAppVersion("4.1.2"));
 
         System.out.println();
         System.out.println("=== 8. 设备标识：UUIDv4 且稳定 ===");
@@ -337,7 +356,7 @@ public class VerifyZcodePlan {
         check("configs 头里带 User-Agent", hasHeader(cfgH, "User-Agent"), "");
 
         // 聊天/额度用的 headers() 也带同一个 X-Platform
-        String[][] genH = com.wbgateway.ZcodeIdentity.headers("3.14.3", "");
+        String[][] genH = com.wbgateway.ZcodeIdentity.headers("4.0.0", "");
         check("聊天/额度头里有 X-Platform", hasHeader(genH, "X-Platform"),
                 "与 configs 同一套桌面身份");
 

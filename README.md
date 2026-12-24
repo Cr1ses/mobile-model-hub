@@ -18,8 +18,12 @@
 
 ## 安装
 
-把 [`MobileModelHub.apk`](MobileModelHub.apk) 传到手机安装（约 253 KB，已签名）。
+从 [GitHub Releases](https://github.com/Cr1ses/mobile-model-hub/releases/latest) 下载
+`MobileModelHub.apk` 传到手机安装（约 259 KB，已签名）。
 支持 Android 7.0（API 24）及以上。用 Android Debug 签名，安装时允许「未知来源」即可。
+
+> APK 是二进制产物，不进 Git 仓库（`.gitignore` 排除 `*.apk`）；
+> 每个版本都挂在对应的 Release 资产里。源码在本仓库，可自行按「从源码构建」重新打包。
 
 > **升级不会丢数据**：签名密钥固定在项目目录（`debug.keystore`），
 > 后续版本可以直接覆盖安装。早期版本每次构建都会换签名，覆盖安装会失败、
@@ -1195,8 +1199,9 @@ APK 当前**尚未接**这条目录（`hasLiveModelCatalog(QODER)` 仍为 false�
 
 - **版本号三处不一致**（历史问题，已统一）：曾出现 `3.14.3` / `3.17.2` / `3.18.2` 三个值。
   领取活动有「客户端版本 ≥ 最低要求」的前置，版本低了 preview 恒空。
-  现在**兜底常量统一为插件值 `3.14.3`**，运行期由 `ZcodeIdentity.appVersion()`
-  从**免鉴权**的 `client/configs` 拉取并缓存一天，官方升版后不用重新发版；
+  现在**兜底常量统一为插件值 `4.0.0`**（2026-12-24 随 `dsh-our-free-model@3.2.6` 升级；
+  插件 `resolveZcodeAppVersion` 会拒绝 major &lt; 4 的值，APK 同口径回退），运行期由
+  `ZcodeIdentity.appVersion()` 从**免鉴权**的 `client/configs` 拉取并缓存一天，官方升版后不用重新发版；
 - **设备标识每次随机**：上游按 `X-Device-Mid` 做风控，官方客户端首次生成后永久复用。
   现在按渠道落盘（`deviceMid`），老渠道读入时自动补一个，聊天/额度/领取复用同一个值。
 
@@ -1790,6 +1795,35 @@ CodeArts 的错误多数是 **HTTP 200 + 流内一帧** `{"error_code":"TM.00001
 - **没有**改 Raccoon 登录流程（仍是 WebView）；`beginRaccoon` / `pollRaccoon` 继续是死代码；
 - 这些全是**降低风控概率**的修补，不是「不会被风控」的保证；也未做真实账号联网验证。
 
+### 第八批（2026-12-24）：按最新插件再对一轮（ZCode 4.0.0 / WorkBuddy 积分单位 / 6004）
+
+2026-12-17 之后插件又发了几版：`dsh-our-free-model` 3.1.0 → **3.2.6**、
+`dsh-connect-workbuddy` → **5.43.1**、`dsh-codearts` → **1.4.26**。直接读插件打包源码
+（`vendor/channel-pack/pack.js` 与 `lib/*.js`）对照，只改**有源码证据**的差异：
+
+| 项 | 插件依据 | 旧实现的问题 | 现在 |
+|---|---|---|---|
+| ZCode 客户端版本 | OFM 3.2.6 `ZCODE_APP_VERSION_FALLBACK = "4.0.0"` + `resolveZcodeAppVersion`（major < 4 回退） | 兜底仍是 `3.14.3`；线上 configs 若下发 3.x 也照单全收 | 兜底升 `4.0.0`；`resolveAppVersion` 拒绝 major < 4，空/非数字回退 4.0.0 |
+| ZCode 身份头 | `buildZcodeHeaders`（3.2.6） | `X-Release-Channel: stable`；没有 `X-Title` / `X-ZCode-Agent` / `X-Os-Version`（按 3.1.0 删掉的） | `X-Release-Channel: production`；补回 `X-Title: Z Code@cli`、`X-ZCode-Agent: glm`、`X-Os-Version: 10.0.22631`（插件是 `os.release()`，Android 固定 Windows 11 值）；`configsHeaders` 同步同一套 |
+| WorkBuddy 积分口径 | dsh-connect-workbuddy 5.40.2 / 5.40.3 | 把所有 `Accounts[]` 不分单位相加 —— `point` / `resource_points` 也被当积分，余额虚高 | `CapacityUnit` 非空只认 `credit` / `credits`（单复数都收）；单位缺失时用 `SubProductCode` 含 `resource_points` 兜底排除；解析抽成 `Credits.parseWorkbuddyAccounts()` 可离线断言 |
+| WorkBuddy 6004 | 5.43.0：`6004` 是**模型级频率限制**（`soft_rate` / 429），不是额度耗尽 | 429 状态码能认出来，但 6004 的中文「频率限制」文案或非 429 承载认不出 | `RiskGuard.classify` 的限流词表补 `6004` / `频率限制`，走限流冷却而不是让用户重登 |
+| 离线验证健壮性 | — | `LoginProviders.parseDate` 只 catch `Exception`，桌面验证无 `android.os.Build` 时抛 `NoClassDefFoundError`（新积分用例触发） | 该处改 catch `Throwable`，继续走 `SimpleDateFormat` 兜底，结果不变 |
+
+**刻意没做**：WorkBuddy 聊天 UA（插件 `CLIENT_UA = CLI/2.63.2 CodeBuddy/2.63.2`，APK 用桌面
+App 身份的 `WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/5.8.3` 且 `X-IDE-Version` 与 UA 同源）——
+两条通道上游都接受，改 UA 会连带 `X-IDE-Version` 派生逻辑，本轮不动；CodeArts 仅 UI /
+自动领取 / 宿主接口变化（1.4.24–1.4.26），协议与内置 9 条模型未变；Qoder / Raccoon / MiniMax
+内置清单与 3.1.0 对齐结果逐项核对**一致**（Raccoon 9 条来自 12-17 实时目录，比插件 6 条 fallback 新）。
+
+**验证**：`verify.ps1` 19 组全绿，合计 **1539** 项断言（比上轮 +11：`VerifyCheckin` 88→90、
+`VerifyZcodePlan` 77→84、`VerifyGuard` 86→88），另二维码 32 项。
+
+**真机冒烟（2026-12-24，覆盖安装 versionCode 2 / versionName 1.1，保留数据）**：
+网关 `/health` 正常，`/v1/models` 可见 16 个模型；真实推理 `workbuddy`、`workbuddy-cn`、
+`minimax` 均 HTTP 200（`max_tokens=16` 的最小请求）。`codearts` / `raccoon` / `qodercn`
+返回 401（`decrypt token fail` / `AUTH_AUTHORIZATION_VERIFY_FAILED` / `personal token is invalid`）——
+是这些渠道的凭据已过期、需在 App 里重新登录，与本次改动无关；`zcode` / `qoder` 当前未启用模型，未做推理。
+
 ## 流式转非流式：为什么「成功但没有动作」比报错更可怕
 
 WorkBuddy 这类上游**只支持流式**，遇到 `stream:false` 直接回 `11101`。网关的做法是
@@ -2129,15 +2163,15 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 ```text
 === 1  网关本体                          PASS 126 / FAIL 0 ===
 === 2  登录                              PASS 113 / FAIL 0 ===
-=== 3  签到                              PASS  88 / FAIL 0 ===
+=== 3  签到                              PASS  90 / FAIL 0 ===
 === 4  模型目录刷新                      PASS  31 / FAIL 0 ===
 === 5  模型规格                          PASS 128 / FAIL 0 ===
 === 6  华为 CodeArts                     PASS 106 / FAIL 0 ===
 === 7  ZCode 协议转换                    PASS  27 / FAIL 0 ===
-=== 7b ZCode 额度 / 领取 / 身份头        PASS  77 / FAIL 0 ===
+=== 7b ZCode 额度 / 领取 / 身份头        PASS  84 / FAIL 0 ===
 === 8  Qoder                             PASS  96 / FAIL 0 ===
 === 9  Qoder cosy 协议                   PASS 103 / FAIL 0 ===
-=== 10 反封号引擎                        PASS  86 / FAIL 0 ===
+=== 10 反封号引擎                        PASS  88 / FAIL 0 ===
 === 12 渠道排序                          PASS  30 / FAIL 0 ===
 === 13 聚合 / 路由 / 鉴权优化（含端到端） PASS 117 / FAIL 0 ===
 === 14 四渠道对齐四个插件                PASS  87 / FAIL 0 ===
@@ -2147,7 +2181,7 @@ powershell -ExecutionPolicy Bypass -File verify.ps1
 === 18 热路径（只解析/序列化一次 · 帧快路径） PASS  37 / FAIL 0 ===
 === 19 指纹伪装                          PASS 110 / FAIL 0 ===
 
-=== 全部验证通过 ===   （合计 1528 项断言，另加二维码编码器 32 项在 Node 侧）
+=== 全部验证通过 ===   （合计 1539 项断言，另加二维码编码器 32 项在 Node 侧）
 ```
 
 ### 17. `verify/VerifyMinimax.java` —— MiniMax 渠道（140 项）
@@ -2293,7 +2327,7 @@ PASS  /v1 不回显 API Key（会被局域网访问）
 的行为 —— 手写 chunked 分块、超大 `Content-Length`、响应头与实际字节是否一致，
 这些用高层客户端根本发不出来。
 
-### 2. `verify/VerifyCheckin.java` —— 签到（88 项）与 `verify/VerifyLogin.java` —— 登录（111 项）
+### 2. `verify/VerifyCheckin.java` —— 签到（90 项）与 `verify/VerifyLogin.java` —— 登录（111 项）
 
 对着假上游跑 Qoder 的真实状态机，逐字段核对落位：
 
@@ -2590,13 +2624,13 @@ POST /v1/chat/completions → 上游 401 APIG.0301 decrypt token fail（假凭�
 | `app/src/com/wbgateway/MainActivity.java` | UI |
 | `verify/Verify.java` | 网关本体验证（123 项断言，含 SSE 伪成功改写 / 鉴权覆盖 / 会话三元组） |
 | `verify/VerifyLogin.java` | 登录验证（113 项断言：设备码状态机 / 续期头 / Qoder sash 头 / Raccoon 头分层 / ZCode 清单） |
-| `verify/VerifyCheckin.java` | 签到 + 自动签到验证（88 项） |
+| `verify/VerifyCheckin.java` | 签到 + 自动签到验证（90 项，含 WorkBuddy 积分单位过滤） |
 | `verify/VerifyCatalog.java` | 模型目录刷新验证（31 项） |
 | `verify/VerifySpec.java` | 模型规格解析验证（128 项） |
 | `verify/VerifyCodeArts.java` | 华为 CodeArts 验证（106 项：签名 / DPoP / 凭据识别 / 9 条实时目录 / 签到链路） |
 | `verify/VerifyZcode.java` | ZCode 协议转换验证（25 项：请求/响应/流式/错误） |
 | `verify/VerifyQoder.java` | Qoder 验证（96 项：基址 / 分区域内置清单 / 规格 / SSE 伪成功） |
-| `verify/VerifyGuard.java` | 反封号引擎验证（86 项：识别 / 策略 / 闸门 / 失败回填 / 冷却跨重启 / 端到端） |
+| `verify/VerifyGuard.java` | 反封号引擎验证（88 项：识别 / 策略 / 闸门 / 失败回填 / 冷却跨重启 / 端到端，含 6004 限流分类） |
 | `verify/VerifyChannelOrder.java` | 渠道排序验证（30 项：默认顺序 / 自定义优先 / 新渠道排最后 / 落盘编号） |
 | `verify/VerifyOptimize.java` | 聚合 / 路由 / 鉴权优化验证（117 项：SSE tool_calls·usage·多候选 / 别名索引 / 常量时间比较 / 端到端 HTTP） |
 | `verify/VerifyCosy.java` | Qoder cosy 协议验证（103 项：自定义 base64 / 签名 / 身份常量 / 分区域清单 / 探测分类） |

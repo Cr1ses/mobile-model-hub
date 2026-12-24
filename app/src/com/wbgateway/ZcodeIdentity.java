@@ -40,11 +40,12 @@ public final class ZcodeIdentity {
     /**
      * 兜底版本号。
      *
-     * <p>2026-12-14 按 dsh-our-free-model 的 channel-pack 规格对齐：插件的
-     * {@code ZCODE_APP_VERSION_FALLBACK} 是 `3.14.3`（原值 `3.18.2` 来自另一轮
-     * 线上实测）。真机上 {@link #appVersion()} 仍会优先用线上最新版。
+     * <p>2026-12-24 按 dsh-our-free-model@3.2.6 的 channel-pack 规格对齐：
+     * 插件的 {@code ZCODE_APP_VERSION_FALLBACK} 已从 `3.14.3` 升到 `4.0.0`，
+     * 且 {@code resolveZcodeAppVersion} 会**拒绝 major &lt; 4 的版本**（回退 4.0.0）。
+     * 真机上 {@link #appVersion()} 仍会优先用线上最新版（同样过一遍 {@link #resolveAppVersion}）。
      */
-    static final String FALLBACK_VERSION = "3.14.3";
+    public static final String FALLBACK_VERSION = "4.0.0";
 
     /**
      * 平台标识：插件的 `zcodePlatformKey()` 是 `${process.platform}-${process.arch}`，
@@ -56,8 +57,21 @@ public final class ZcodeIdentity {
     /** `X-Os-Category`：插件 `buildZcodeHeaders` 的固定值 `windows`。 */
     static final String OS_CATEGORY = "windows";
 
-    /** `X-Title`（旧实现有、插件无；保留常量仅为兼容旧调用）。 */
-    static final String TITLE = "Z Code@win32";
+    /**
+     * `X-Os-Version`：插件 `buildZcodeHeaders` 用 `os.release()`（Windows 形如
+     * `10.0.22631`）。Android 上没有真实 Windows 版本可报，这里固定成一个
+     * Windows 11 23H2 的 release 字符串，与 `X-Platform: win32-x64` 自洽。
+     */
+    static final String OS_VERSION = "10.0.22631";
+
+    /** `X-Title`：插件 `buildZcodeHeaders` 的固定值 `Z Code@cli`。 */
+    static final String TITLE = "Z Code@cli";
+
+    /** `X-ZCode-Agent`：插件 `buildZcodeHeaders` 的固定值 `glm`。 */
+    static final String ZCODE_AGENT = "glm";
+
+    /** `X-Release-Channel`：插件 3.2.6 已从 `stable` 改为 `production`。 */
+    static final String RELEASE_CHANNEL = "production";
 
     /** 动态版本的缓存时长：一天足够（官方不会一天升两次）。 */
     private static final long CONFIG_TTL_MS = 24L * 60L * 60L * 1000L;
@@ -193,6 +207,27 @@ public final class ZcodeIdentity {
     }
 
     /**
+     * 与插件 `resolveZcodeAppVersion` 同口径：major 解析不出或 &lt; 4 时回退
+     * {@link #FALLBACK_VERSION}；否则原样返回（去空白）。
+     *
+     * <p>为什么必须挡 major &lt; 4：插件 3.2.6 起显式拒绝 3.x 的 app_version
+     * （线上 configs 仍可能下发旧值），继续按 3.x 发会被当作过期客户端。
+     */
+    public static String resolveAppVersion(String raw) {
+        if (raw == null) return FALLBACK_VERSION;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return FALLBACK_VERSION;
+        int dot = trimmed.indexOf('.');
+        String major = dot < 0 ? trimmed : trimmed.substring(0, dot);
+        try {
+            if (Integer.parseInt(major) < 4) return FALLBACK_VERSION;
+        } catch (NumberFormatException e) {
+            return FALLBACK_VERSION;
+        }
+        return trimmed;
+    }
+
+    /**
      * 拉一次 `client/configs`（免鉴权），缓存版本号与验证码参数。
      *
      * <p>这个接口**不需要 token**，所以在登录前也能用；失败就静默退回兜底值
@@ -245,7 +280,7 @@ public final class ZcodeIdentity {
             configFetchFailed = false;
             // 上游会下发「当前客户端版本」；字段名在几版里变过，都试一遍。
             String ver = firstNonEmpty(configs, "appVersion", "app_version", "latestVersion", "version");
-            if (isPrintableAscii(ver)) cachedVersion = ver.trim();
+            if (isPrintableAscii(ver) && !ver.trim().isEmpty()) cachedVersion = resolveAppVersion(ver);
             JSONObject captcha = configs.optJSONObject("captcha");
             if (captcha != null) cachedCaptcha = captcha;
             // 客户端内置模型：插件 fetchZcodeModels 的同一来源（`data.builtinModels`，
@@ -358,11 +393,14 @@ public final class ZcodeIdentity {
                 {"User-Agent", "ZCode/" + FALLBACK_VERSION},
                 {"HTTP-Referer", "https://zcode.z.ai"},
                 {"X-ZCode-App-Version", FALLBACK_VERSION},
-                {"X-Release-Channel", "stable"},
+                {"X-Release-Channel", RELEASE_CHANNEL},
+                {"X-Title", TITLE},
+                {"X-ZCode-Agent", ZCODE_AGENT},
                 {"X-Client-Language", "zh-CN"},
                 {"X-Client-Timezone", "Asia/Shanghai"},
                 {"X-Platform", PLATFORM},
                 {"X-Os-Category", OS_CATEGORY},
+                {"X-Os-Version", OS_VERSION},
         };
     }
 
@@ -375,10 +413,12 @@ public final class ZcodeIdentity {
     public static String[][] headers(String version, String device) {
         String ver = version == null || version.trim().isEmpty() ? appVersion() : version.trim();
         String platform = PLATFORM;
-        // ⚠ 2026-12-14 按 dsh-our-free-model channel-pack 的 buildZcodeHeaders 对齐：
+        // ⚠ 2026-12-24 按 dsh-our-free-model@3.2.6 channel-pack 的 buildZcodeHeaders 对齐：
         //   - X-Platform 是 `${process.platform}-${process.arch}` → 桌面 `win32-x64`
         //   - X-Os-Category 是固定 `windows`
-        //   - 没有 X-ZCode-Agent / X-Title（旧实现多发的两个，插件不发）
+        //   - X-Release-Channel 由 `stable` 改为 `production`
+        //   - 重新带上 X-Title (`Z Code@cli`) / X-ZCode-Agent (`glm`) —— 3.2.6 插件又发了
+        //   - 补 X-Os-Version（插件是 os.release()，这里固定 Windows 11 值）
         //   - 时区固定 `Asia/Shanghai`（插件固定值，不随系统时区）
         //   - HTTP-Referer 不带尾部斜杠（插件为 ZCODE_ORIGIN 原值）
         //   - 补上 anthropic-version
@@ -386,11 +426,14 @@ public final class ZcodeIdentity {
                 {"User-Agent", "ZCode/" + ver},
                 {"HTTP-Referer", "https://zcode.z.ai"},
                 {"X-ZCode-App-Version", ver},
-                {"X-Release-Channel", "stable"},
+                {"X-Release-Channel", RELEASE_CHANNEL},
+                {"X-Title", TITLE},
+                {"X-ZCode-Agent", ZCODE_AGENT},
                 {"X-Client-Language", "zh-CN"},
                 {"X-Client-Timezone", "Asia/Shanghai"},
                 {"X-Platform", platform},
                 {"X-Os-Category", OS_CATEGORY},
+                {"X-Os-Version", OS_VERSION},
                 {"anthropic-version", "2023-06-01"},
         };
         if (device == null || device.trim().isEmpty()) return base;

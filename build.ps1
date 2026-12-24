@@ -30,7 +30,7 @@ Write-Host "=== 2/8 链接资源（aapt2 link）===" -ForegroundColor Cyan
     --manifest "$WORK\app\AndroidManifest.xml" `
     --java "$OUT\gen" `
     --min-sdk-version 24 --target-sdk-version 34 `
-    --version-code 1 --version-name "1.0" `
+    --version-code 2 --version-name "1.1" `
     "$OUT\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link 失败" }
 

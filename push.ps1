@@ -41,7 +41,7 @@ Write-Host "=== 2/3 创建仓库（已存在则跳过）===" -ForegroundColor Cy
 $repoBody = @{
     name        = $Repo
     description = $Description
-    private     = $true
+    private     = $false
     auto_init   = $false
 } | ConvertTo-Json
 try {
@@ -58,17 +58,22 @@ try {
 }
 
 Write-Host "=== 3/3 推送 ===" -ForegroundColor Cyan
-# 用 token 的 URL 形式推送，避免交互式密码提示
-$remoteUrl = "https://$Owner`:$Token@github.com/$Owner/$Repo.git"
+# 用 http.extraHeader 传凭据，不把 token 拼进 remote URL：
+# 即使 push 失败抛异常，.git/config 里也永远不会残留 token。
+# （旧实现把 token 写进 remote URL，一旦 push 报错中断，抹除语句执行不到。）
+$remoteUrl = "https://github.com/$Owner/$Repo.git"
+$basicAuth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${Owner}:$Token"))
 & git remote remove origin 2>$null
 & git remote add origin $remoteUrl
-& git push -u origin main
-if ($LASTEXITCODE -ne 0) {
-    throw "推送失败（见上面的 git 输出）"
+try {
+    & git -c "http.https://github.com.extraheader=AUTHORIZATION: basic $basicAuth" push -u origin main
+    if ($LASTEXITCODE -ne 0) {
+        throw "推送失败（见上面的 git 输出）"
+    }
+} finally {
+    $basicAuth = $null
+    & git remote set-url origin $remoteUrl
 }
-
-# 推完把 remote 里的 token 抹掉，避免留在 .git/config
-& git remote set-url origin "https://github.com/$Owner/$Repo.git"
 
 Write-Host ""
 Write-Host "=== 完成 ===" -ForegroundColor Green

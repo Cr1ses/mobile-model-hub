@@ -395,13 +395,40 @@ public final class Credits {
             accounts = findAccounts(resp);
         }
         if (accounts == null) return Result.fail("积分响应缺少 Accounts");
+        return parseWorkbuddyAccounts(accounts, now);
+    }
 
+    /**
+     * 解析 WorkBuddy `Accounts[]` → 积分结果（纯函数，可离线验证）。
+     *
+     * <p>2026-12-24 按 dsh-connect-workbuddy@5.43.1 的 `credits` 解析补齐单位过滤：
+     * 上游同一个响应里混着**积分**与**云服务资源点**（`CapacityUnit: point` /
+     * `SubProductCode: resource_points`）。旧实现把它们全按 credits 相加，
+     * 于是账号看起来「积分虚高」，实际能花的积分远少于此（5.40.2 修复）。
+     * 规则与插件逐字一致：
+     * <ul>
+     *   <li>`CapacityUnit` 非空 → 只认 `credit` / `credits`（5.40.3 起两种单复数都收）；</li>
+     *   <li>`CapacityUnit` 缺失 → 用 `SubProductCode` 含 `resource_points` 兜底排除。</li>
+     * </ul>
+     */
+    public static Result parseWorkbuddyAccounts(JSONArray accounts, long now) {
         double total = 0;
         long nearestExpiry = 0;
         List<Package> packages = new ArrayList<>();
         for (int i = 0; i < accounts.length(); i += 1) {
             JSONObject account = accounts.optJSONObject(i);
             if (account == null) continue;
+
+            // —— 单位过滤（插件 5.40.2 / 5.40.3 同款）——
+            String unitRaw = account.optString("CapacityUnit", "");
+            boolean hasUnit = unitRaw != null && !unitRaw.trim().isEmpty();
+            String unit = hasUnit ? unitRaw.trim().toLowerCase(Locale.ROOT) : "";
+            boolean isCreditsUnit = "credits".equals(unit) || "credit".equals(unit);
+            String subProduct = account.optString("SubProductCode", "");
+            boolean resourcePoints = subProduct != null
+                    && subProduct.trim().toLowerCase(Locale.ROOT).contains("resource_points");
+            if (hasUnit ? !isCreditsUnit : resourcePoints) continue;
+
             boolean monthly = num(account, "CapacityType") == 4;
             // ⚠ 优先读 `CycleCapacityRemainPrecise`：
             // 原来的判断条件里认了它，但取值只从整数的 `CycleCapacityRemain` 读 ——

@@ -227,7 +227,8 @@ public class LoginProviders {
         SPECS.put(ZCODE, new Spec(
                 ZCODE, "ZCode（智谱）",
                 "https://zcode.z.ai", "https://zcode.z.ai", "zcode.z.ai",
-                "zcode", "zcode", "ZCode/3.14.3", "https://zcode.z.ai/", false));
+                "zcode", "zcode", "ZCode/" + ZcodeIdentity.FALLBACK_VERSION,
+                "https://zcode.z.ai/", false));
 
         SPECS.put(RACCOON, new Spec(
                 RACCOON, "Raccoon（商汤）",
@@ -1986,7 +1987,10 @@ public class LoginProviders {
             if (android.os.Build.VERSION.SDK_INT >= 26) {
                 return java.time.Instant.parse(s).toEpochMilli();
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
+            // 桌面验证没有 android.os.Build：NoClassDefFoundError 是 Error 不是 Exception，
+            // 只 catch Exception 会让它冒出去（VerifyCheckin 的积分解析用例踩到）。
+            // 吞掉后走下面的 SimpleDateFormat 兜底，结果一致。
         }
         String[] patterns = {
                 "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",

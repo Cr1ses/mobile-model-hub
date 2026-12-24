@@ -976,6 +976,10 @@ public final class RiskGuard {
                 || low.contains("resource_limit")
                 || low.contains("resource limit")
                 || low.contains("10605")
+                // WorkBuddy 的模型限流码 6004（dsh-connect-workbuddy 5.43.0 明确归为
+                // soft_rate / 429，不是额度耗尽）：中文正文是「您的使用量已超出频率限制…」。
+                || low.contains("6004")
+                || low.contains("频率限制")
                 || low.contains("请求过于频繁")
                 || low.contains("频率过快")
                 || low.contains("请求频繁");

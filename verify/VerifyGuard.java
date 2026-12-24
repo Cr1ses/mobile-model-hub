@@ -78,6 +78,14 @@ public class VerifyGuard {
         check("500 判为上游服务异常",
                 RiskGuard.classify(500, "internal error") == RiskGuard.KIND_SERVER, "");
         check("普通成功响应不是风险", RiskGuard.classify(200, "{\"ok\":true}") == RiskGuard.KIND_NONE, "");
+        // WorkBuddy 6004：模型级频率限制（dsh-connect-workbuddy 5.43.0 归为 soft_rate/429），
+        // 不是额度耗尽、更不是凭据失效 —— 必须走限流冷却而不是让用户重登。
+        check("WorkBuddy 6004 频率限制判为限流（不是额度/凭据）",
+                RiskGuard.classify(429, "{\"code\":6004,\"msg\":\"您的使用量已超出频率限制，将在 2026-09-30 02:30:30 UTC+8 重置，您也可以切换其他模型继续使用。\"}")
+                        == RiskGuard.KIND_RATE_LIMIT, "");
+        check("6004 中文频率限制文案即使非 429 也判为限流",
+                RiskGuard.classify(400, "{\"code\":6004,\"msg\":\"您的使用量已超出频率限制\"}")
+                        == RiskGuard.KIND_RATE_LIMIT, "");
 
         System.out.println("=== 2. 冷却阶梯与 Retry-After ===");
         RiskGuard.Policy p = new RiskGuard.Policy();

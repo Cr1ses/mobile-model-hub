@@ -140,8 +140,13 @@ Write-Host "=== 11/11 二维码编码器 ===" -ForegroundColor Cyan
 $env:WB_CLASSES = $OUT
 if (-not $env:WB_QRCODE_MODULE) {
     # 参考实现可能装在别处；找不到就明确跳过，不假装通过
-    $candidate = Join-Path $env:TEMP 'wg-qr\node_modules\qrcode'
-    if (Test-Path $candidate) { $env:WB_QRCODE_MODULE = $candidate }
+    $candidates = @(
+        (Join-Path $env:TEMP 'wg-qr\node_modules\qrcode'),
+        (Join-Path $env:USERPROFILE '.dsh\profiles\desktop\node_modules\qrcode')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) { $env:WB_QRCODE_MODULE = $candidate; break }
+    }
 }
 if (-not $env:WB_QRCODE_MODULE) {
     Write-Host "  跳过：未找到参考实现 qrcode 包（npm i qrcode 或设置 WB_QRCODE_MODULE）" -ForegroundColor Yellow

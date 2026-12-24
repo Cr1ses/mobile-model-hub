@@ -481,6 +481,52 @@ public class VerifyCheckin {
                 "选出 " + pendingEmpty.size() + " 个");
 
         System.out.println();
+        System.out.println("=== 13. WorkBuddy 积分单位过滤（对齐 dsh-connect-workbuddy 5.40.2/5.40.3）===");
+        long now = System.currentTimeMillis();
+        org.json.JSONArray acc = new org.json.JSONArray();
+        // 1) 正规 credits 单位（月度）
+        org.json.JSONObject a1 = new org.json.JSONObject();
+        a1.put("CapacityUnit", "credits");
+        a1.put("CapacityType", 4);
+        a1.put("CycleCapacityRemainPrecise", 100);
+        a1.put("CycleEndTime", "2099-01-01 00:00:00");
+        a1.put("PackageName", "月度积分包");
+        acc.put(a1);
+        // 2) 单数 credit 也认（5.40.3 修复：此前只认复数）
+        org.json.JSONObject a2 = new org.json.JSONObject();
+        a2.put("CapacityUnit", "credit");
+        a2.put("CapacityType", 0);
+        a2.put("CycleCapacityRemain", 7);
+        a2.put("ExpiredTime", "2099-01-01 00:00:00");
+        acc.put(a2);
+        // 3) 资源点（point）必须排除
+        org.json.JSONObject a3 = new org.json.JSONObject();
+        a3.put("CapacityUnit", "point");
+        a3.put("CapacityType", 0);
+        a3.put("CapacityRemain", 99999);
+        a3.put("ExpiredTime", "2099-01-01 00:00:00");
+        acc.put(a3);
+        // 4) 无单位 + SubProductCode=resource_points 也要排除
+        org.json.JSONObject a4 = new org.json.JSONObject();
+        a4.put("SubProductCode", "resource_points");
+        a4.put("CapacityType", 0);
+        a4.put("CapacityRemain", 88888);
+        a4.put("ExpiredTime", "2099-01-01 00:00:00");
+        acc.put(a4);
+        // 5) 无单位、无 resource_points → 仍计入（旧行为）
+        org.json.JSONObject a5 = new org.json.JSONObject();
+        a5.put("CapacityType", 0);
+        a5.put("CapacityRemain", 3);
+        a5.put("ExpiredTime", "2099-01-01 00:00:00");
+        acc.put(a5);
+        com.wbgateway.Credits.Result wbCredits = com.wbgateway.Credits.parseWorkbuddyAccounts(acc, now);
+        check("只统计积分：100 + 7 + 3 = 110（point / resource_points 被排除）",
+                wbCredits.ok && Math.abs(wbCredits.total - 110.0) < 0.0001,
+                "total=" + wbCredits.total);
+        check("包数也只剩 3 个积分包", wbCredits.packages.size() == 3,
+                "packages=" + wbCredits.packages.size());
+
+        System.out.println();
         System.out.println("=== 结果：PASS " + pass + " / FAIL " + fail + " ===");
         if (fail > 0) System.exit(1);
     }
