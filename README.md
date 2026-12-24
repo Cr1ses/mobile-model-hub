@@ -19,7 +19,7 @@
 ## 安装
 
 从 [GitHub Releases](https://github.com/Cr1ses/mobile-model-hub/releases/latest) 下载
-`MobileModelHub.apk` 传到手机安装（约 259 KB，已签名）。
+`MobileModelHub.apk` 传到手机安装（约 253 KB / 258,929 字节，已签名）。
 支持 Android 7.0（API 24）及以上。用 Android Debug 签名，安装时允许「未知来源」即可。
 
 > APK 是二进制产物，不进 Git 仓库（`.gitignore` 排除 `*.apk`）；
